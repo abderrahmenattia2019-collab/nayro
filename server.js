@@ -135,8 +135,20 @@ function compactContext(raw) {
   }
 }
 
+/**
+ * Accepts keys pasted with wrapping quotes or an accidental `Bearer ` prefix,
+ * which are the usual copy/paste artifacts from the provider console.
+ */
+function sanitizeKey(raw) {
+  return String(raw || '')
+    .trim()
+    .replace(/^['"`]+|['"`]+$/g, '')
+    .replace(/^bearer\s+/i, '')
+    .trim()
+}
+
 function assistantConfig() {
-  const key = (process.env.GROQ_API_KEY || process.env.AI_API_KEY || '').trim()
+  const key = sanitizeKey(process.env.GROQ_API_KEY || process.env.AI_API_KEY || '')
   return {
     key,
     configured: Boolean(key),

@@ -199,6 +199,19 @@ test('malformed requests are rejected without calling the provider', async (t) =
   assert.equal(wrongMethod.status, 405)
 })
 
+test('a key pasted with wrapping quotes or a Bearer prefix still reaches the provider cleanly', async (t) => {
+  const stub = await startStub(t, () => ({
+    status: 200,
+    payload: { choices: [{ message: { content: 'باهي، نجم نعاونك.' } }] },
+  }))
+  useEnv(t, { GROQ_API_KEY: '" gsk_test_quoted "', AI_BASE_URL: stub.url })
+  const app = await startApp(t)
+
+  const response = await postChat(app, { message: 'شنوة عندي اليوم؟', context })
+  assert.equal(response.status, 200)
+  assert.equal(stub.seen[0].headers.authorization, 'Bearer gsk_test_quoted')
+})
+
 test('the assistant endpoint never returns the provider key to the browser', async (t) => {
   const stub = await startStub(t, () => ({ status: 200, payload: { choices: [{ message: { content: 'تمام' } }] } }))
   useEnv(t, { GROQ_API_KEY: 'super-secret-key', AI_BASE_URL: stub.url })
