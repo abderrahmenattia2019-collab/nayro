@@ -10,7 +10,11 @@ import { createAppServer } from './server.js'
 
 const listen = (server) =>
   new Promise((resolve) => {
-    server.listen(0, '127.0.0.1', () => resolve(`http://127.0.0.1:${server.address().port}`))
+    // Bind the same interface the production server uses, on an ephemeral port.
+    server.listen(0, '0.0.0.0', () => {
+      const { address, port } = server.address()
+      resolve(`http://${address}:${port}`)
+    })
   })
 
 const close = (server) =>
@@ -170,7 +174,7 @@ test('a rejected key is reported as an auth error, not as a model reply', async 
 })
 
 test('an unreachable provider reports a network error', async (t) => {
-  useEnv(t, { GROQ_API_KEY: 'test-key-not-real', AI_BASE_URL: 'http://127.0.0.1:1' })
+  useEnv(t, { GROQ_API_KEY: 'test-key-not-real', AI_BASE_URL: 'http://0.0.0.0:1' })
   const app = await startApp(t)
 
   const response = await postChat(app, { message: 'قداش عندي ملفات؟', context })
