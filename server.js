@@ -343,6 +343,18 @@ async function readJsonBody(req) {
 const SEARCH_DIRECTIVE =
   'المستخدم طلب صراحة البحث في الويب: لازم تعيّط لأداة browser_search (tool call) قبل ما تجاوب، و بعدها جاوب من النتائج الحقيقية مع الروابط. ما تجاوبش من معرفتك الخاصة و ما تخترعش أخبار.'
 
+/** Re-ask once with a stricter reminder: the model occasionally skips the tool. */
+function nudgeSearch(messages) {
+  return messages.map((entry, index) =>
+    index === 0 && entry.role === 'system'
+      ? {
+          ...entry,
+          content: `${entry.content}\n\nتذكير مهم: عيّط لأداة browser_search توّا (tool call) و جاوب من النتائج اللي ترجّعها.`,
+        }
+      : entry,
+  )
+}
+
 function buildMessages(body, { forceSearch = false } = {}) {
   const message = clip(body?.message, MAX_MESSAGE_CHARS).trim()
   const messages = [
