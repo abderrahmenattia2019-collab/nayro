@@ -7,6 +7,7 @@
  */
 import { createServer } from 'node:http'
 import { readFile, stat } from 'node:fs/promises'
+import { setDefaultResultOrder } from 'node:dns'
 import { extname, join, normalize, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -21,6 +22,12 @@ const UPSTREAM_TIMEOUT_MS = 25000
 /** Groq free tier is OpenAI-compatible; override with AI_BASE_URL / AI_MODEL. */
 const DEFAULT_BASE_URL = 'https://api.groq.com/openai/v1'
 const DEFAULT_MODEL = 'openai/gpt-oss-120b'
+
+/**
+ * Some container networks advertise IPv6 without a working route to public
+ * APIs, which makes the provider call fail instantly. Prefer IPv4 lookups.
+ */
+setDefaultResultOrder('ipv4first')
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -228,11 +235,18 @@ async function handleAssistantChat(req, res) {
     })
   } catch (error) {
     const timedOut = error?.name === 'TimeoutError' || error?.name === 'AbortError'
+    console.error(
+      '[assistant] provider request failed:',
+      error?.name,
+      error?.message,
+      error?.cause?.code || error?.cause?.message || '',
+    )
     return sendJson(res, timedOut ? ERRORS.timeout.status : ERRORS.network_error.status, fail(timedOut ? 'timeout' : 'network_error'))
   }
 
   if (!upstream.ok) {
     const detail = (await upstream.text().catch(() => '')).slice(0, 400)
+    console.error('[assistant] provider responded', upstream.status, detail.slice(0, 200))
     if (upstream.status === 401 || upstream.status === 403) {
       return sendJson(res, ERRORS.auth_error.status, fail('auth_error', { detail }))
     }
