@@ -62,6 +62,7 @@ export function AppDataProvider({ children }) {
   const [folders] = useState(sampleFolders)
   const [toast, setToast] = useState(null)
   const tasksRef = useRef(tasks)
+  const eventsRef = useRef(events)
   const toastTimer = useRef(null)
 
   useEffect(() => {
@@ -70,6 +71,7 @@ export function AppDataProvider({ children }) {
   }, [tasks])
 
   useEffect(() => {
+    eventsRef.current = events
     persistEvents(events)
   }, [events])
 
@@ -124,6 +126,15 @@ export function AppDataProvider({ children }) {
       notify('تحيّدت المهمة 🗑️', 'danger')
     },
     [notify],
+  )
+
+  /**
+   * Live view of the committed store. The assistant verifies a write against
+   * this before telling the user that it succeeded.
+   */
+  const getSnapshot = useCallback(
+    () => ({ tasks: tasksRef.current, events: eventsRef.current }),
+    [],
   )
 
   const addEvent = useCallback(
@@ -206,6 +217,7 @@ export function AppDataProvider({ children }) {
       updateTask,
       toggleTask,
       deleteTask,
+      getSnapshot,
       addEvent,
       updateEvent,
       deleteEvent,
@@ -225,6 +237,7 @@ export function AppDataProvider({ children }) {
       updateTask,
       toggleTask,
       deleteTask,
+      getSnapshot,
       addEvent,
       updateEvent,
       deleteEvent,
