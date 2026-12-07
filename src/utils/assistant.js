@@ -80,8 +80,9 @@ const RATE_LIMIT_FALLBACK_MESSAGE =
  * Ask the model through the server endpoint. The server decides whether to use
  * Groq's built-in browser search, or — in `multi` mode — retrieve results from
  * the configured SearXNG instance first and only summarise them.
- * @param {object} [options] `searchMode`: 'auto' | 'multi' | 'off'; `language`: 'ar-TN' | 'en'
- * @returns {Promise<{reply: string, sources: Array<{title: string, url: string, snippet?: string, engines?: string[]}>, search: object}>}
+ * @param {object} [options] `searchMode`: 'auto' | 'multi' | 'off'; `language`: 'ar-TN' | 'en';
+ *   `conversationId` continues a saved conversation instead of starting a new one.
+ * @returns {Promise<{reply: string, sources: Array<{title: string, url: string, snippet?: string, engines?: string[]}>, search: object, conversationId: string|null, conversation: object|null, history: object|null}>}
  * @throws {AssistantError} with a message already localised by the server;
  *   rate-limit failures also carry `details`/`retryAfterSeconds`.
  */
@@ -104,6 +105,8 @@ export async function generateReply(text, context, history = [], options = {}) {
         history,
         searchMode,
         language: options.language || undefined,
+        // Optional: continue an existing conversation so the server appends to it.
+        conversationId: options.conversationId || undefined,
       }),
     })
   } catch {
@@ -126,6 +129,11 @@ export async function generateReply(text, context, history = [], options = {}) {
   return {
     reply: data.reply,
     sources: Array.isArray(data.sources) ? data.sources : [],
+    // The server owns the conversation record; the header also arrives on error
+    // responses, so a failed turn keeps its conversation id.
+    conversationId: response.headers.get('X-Conversation-Id') || data.conversation?.id || null,
+    conversation: data.conversation || null,
+    history: data.history || null,
     search: {
       mode: data.search?.mode || searchMode,
       provider: data.search?.provider || 'groq_browser_search',
