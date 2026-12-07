@@ -169,7 +169,7 @@ test('a rejected key is reported as an auth error, not as a model reply', async 
   const response = await postChat(app, { message: 'كيفاش ننظّم نهاري؟', context })
   const data = await response.json()
 
-  assert.equal(response.status, 502)
+  assert.equal(response.status, 503)
   assert.equal(data.error.code, 'auth_error')
 })
 
@@ -180,7 +180,7 @@ test('an unreachable provider reports a network error', async (t) => {
   const response = await postChat(app, { message: 'قداش عندي ملفات؟', context })
   const data = await response.json()
 
-  assert.equal(response.status, 502)
+  assert.equal(response.status, 503)
   assert.equal(data.error.code, 'network_error')
 })
 
