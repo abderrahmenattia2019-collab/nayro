@@ -11,6 +11,8 @@ import { setDefaultResultOrder } from 'node:dns'
 import { extname, join, normalize, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
+import { searchSearxng, searxConfig } from './server/searxng.js'
+
 const HERE = fileURLToPath(new URL('.', import.meta.url))
 const DEFAULT_ROOT = join(HERE, 'dist')
 
@@ -100,6 +102,35 @@ const ERRORS = {
     status: 503,
     message:
       'البحث في الويب ما تفعّلش في هذا الحساب ولا في هذا النموذج توّا.\nما نجمناش نقلّبو على معطيات حديثة، و ما نعطيكش جواب مخترع.\nعاود جرّب بلا بحث، ولا تحقّق من صلاحيات المفتاح في Settings → Environment variables.',
+  },
+  searxng_not_configured: {
+    status: 503,
+    message:
+      'البحث متعدد المحرّكات ما تفعّلش: السيرفر ما عندوش عنوان SearXNG.\nزيد المتغيّر SEARXNG_URL في Settings → Environment variables (ماشي في الكود) و عاود جرّب.',
+  },
+  searxng_invalid_config: {
+    status: 503,
+    message:
+      'عنوان SearXNG (SEARXNG_URL) موش صحيح. لازم يبدا بـ http:// ولا https:// و يكون عنوان المثال متاعك بلا مسار زايد.',
+  },
+  searxng_json_disabled: {
+    status: 503,
+    message:
+      'نسخة SearXNG هذي ما ترجّعش JSON: لازم تفعّل search.formats: [html, json] في settings.yml و تعاود تشغّل المثال.',
+  },
+  searxng_auth_error: {
+    status: 503,
+    message: 'نسخة SearXNG رفضت التصريح. تحقّق من SEARXNG_TOKEN ولا من كلمة السر اللي في العنوان.',
+  },
+  searxng_rate_limited: {
+    status: 429,
+    message:
+      'نسخة SearXNG رفضت الطلبات برشا في وقت قصير. استنّى شوية و عاود جرّب، ولا حلّ limiter في settings.yml.',
+  },
+  searxng_unavailable: {
+    status: 503,
+    message:
+      'ما نجمناش نوصلو لنسخة SearXNG توّا. عاود جرّب بعد شوية، ولا تحقّق من SEARXNG_URL و من الشبكة تع السيرفر.',
   },
   bad_request: {
     status: 400,
