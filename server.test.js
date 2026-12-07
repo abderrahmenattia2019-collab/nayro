@@ -13,13 +13,22 @@ const listen = (server) =>
     server.listen(0, '127.0.0.1', () => resolve(`http://127.0.0.1:${server.address().port}`))
   })
 
-const close = (server) => new Promise((resolve) => server.close(resolve))
+const close = (server) =>
+  new Promise((resolve) => {
+    server.closeAllConnections?.()
+    server.close(() => resolve())
+  })
 
-function startApp() {
-  return listen(createAppServer({ root: new URL('.', import.meta.url).pathname }))
+/** Boots the app server on a random port and registers its teardown. */
+async function startApp(t) {
+  const server = createAppServer({ root: new URL('.', import.meta.url).pathname })
+  const url = await listen(server)
+  t.after(() => close(server))
+  return url
 }
 
-async function startStub(respond) {
+/** Fake AI provider: records the request and replies with a scripted response. */
+async function startStub(t, respond) {
   const seen = []
   const server = createServer(async (req, res) => {
     const chunks = []
@@ -32,22 +41,24 @@ async function startStub(respond) {
     res.end(JSON.stringify(payload))
   })
   const url = await listen(server)
-  return { url, seen, stop: () => close(server) }
+  t.after(() => close(server))
+  return { url, seen }
 }
 
-function withEnv(patch) {
+/** Sets env vars for one test and restores them afterwards. */
+function useEnv(t, patch) {
   const previous = {}
   for (const [key, value] of Object.entries(patch)) {
     previous[key] = process.env[key]
     if (value === undefined) delete process.env[key]
     else process.env[key] = value
   }
-  return () => {
+  t.after(() => {
     for (const [key, value] of Object.entries(previous)) {
       if (value === undefined) delete process.env[key]
       else process.env[key] = value
     }
-  }
+  })
 }
 
 const postChat = (base, body) =>
@@ -65,12 +76,8 @@ const context = {
 }
 
 test('status reports the assistant as not configured when no key is present', async (t) => {
-  const restore = withEnv({ GROQ_API_KEY: undefined, AI_API_KEY: undefined })
-  const app = await startApp()
-  t.after(async () => {
-    restore()
-    await close(app)
-  })
+  useEnv(t, { GROQ_API_KEY: undefined, AI_API_KEY: undefined })
+  const app = await startApp(t)
 
   const response = await fetch(`${app}/api/assistant/status`)
   const data = await response.json()
@@ -81,12 +88,8 @@ test('status reports the assistant as not configured when no key is present', as
 })
 
 test('chat without a key returns a helpful setup error instead of a fake reply', async (t) => {
-  const restore = withEnv({ GROQ_API_KEY: undefined, AI_API_KEY: undefined })
-  const app = await startApp()
-  t.after(async () => {
-    restore()
-    await close(app)
-  })
+  useEnv(t, { GROQ_API_KEY: undefined, AI_API_KEY: undefined })
+  const app = await startApp(t)
 
   const response = await postChat(app, { message: 'شنوة عندي اليوم؟', context })
   const data = await response.json()
@@ -98,24 +101,22 @@ test('chat without a key returns a helpful setup error instead of a fake reply',
 })
 
 test('chat forwards the user question and app data to the provider and returns its reply', async (t) => {
-  const stub = await startStub(() => ({
+  const stub = await startStub(t, () => ({
     status: 200,
     payload: {
       choices: [{ message: { content: 'عندك تقرير المشروع الشهري على 17:00 و اجتماع الفريق على 09:30.' } }],
     },
   }))
-  const restore = withEnv({ GROQ_API_KEY: 'test-key-not-real', AI_BASE_URL: stub.url, AI_MODEL: 'test-model' })
-  const app = await startApp()
-  t.after(async () => {
-    restore()
-    await stub.stop()
-    await close(app)
-  })
+  useEnv(t, { GROQ_API_KEY: 'test-key-not-real', AI_BASE_URL: stub.url, AI_MODEL: 'test-model' })
+  const app = await startApp(t)
 
   const response = await postChat(app, {
     message: 'شنوة عندي اليوم؟',
     context,
-    history: [{ role: 'user', text: 'أهلا' }, { role: 'assistant', text: 'أهلا بيك 👋' }],
+    history: [
+      { role: 'user', text: 'أهلا' },
+      { role: 'assistant', text: 'أهلا بيك 👋' },
+    ],
   })
   const data = await response.json()
 
@@ -138,18 +139,13 @@ test('chat forwards the user question and app data to the provider and returns i
 })
 
 test('an exhausted free quota surfaces as a quota error with retry guidance', async (t) => {
-  const stub = await startStub(() => ({
+  const stub = await startStub(t, () => ({
     status: 429,
     headers: { 'retry-after': '12' },
     payload: { error: { message: 'Rate limit reached for requests' } },
   }))
-  const restore = withEnv({ GROQ_API_KEY: 'test-key-not-real', AI_BASE_URL: stub.url })
-  const app = await startApp()
-  t.after(async () => {
-    restore()
-    await stub.stop()
-    await close(app)
-  })
+  useEnv(t, { GROQ_API_KEY: 'test-key-not-real', AI_BASE_URL: stub.url })
+  const app = await startApp(t)
 
   const response = await postChat(app, { message: 'قداش فمّا مهام باقية؟', context })
   const data = await response.json()
@@ -162,14 +158,9 @@ test('an exhausted free quota surfaces as a quota error with retry guidance', as
 })
 
 test('a rejected key is reported as an auth error, not as a model reply', async (t) => {
-  const stub = await startStub(() => ({ status: 401, payload: { error: { message: 'Invalid API Key' } } }))
-  const restore = withEnv({ GROQ_API_KEY: 'wrong-key', AI_BASE_URL: stub.url })
-  const app = await startApp()
-  t.after(async () => {
-    restore()
-    await stub.stop()
-    await close(app)
-  })
+  const stub = await startStub(t, () => ({ status: 401, payload: { error: { message: 'Invalid API Key' } } }))
+  useEnv(t, { GROQ_API_KEY: 'wrong-key', AI_BASE_URL: stub.url })
+  const app = await startApp(t)
 
   const response = await postChat(app, { message: 'كيفاش ننظّم نهاري؟', context })
   const data = await response.json()
@@ -179,12 +170,8 @@ test('a rejected key is reported as an auth error, not as a model reply', async 
 })
 
 test('an unreachable provider reports a network error', async (t) => {
-  const restore = withEnv({ GROQ_API_KEY: 'test-key-not-real', AI_BASE_URL: 'http://127.0.0.1:1' })
-  const app = await startApp()
-  t.after(async () => {
-    restore()
-    await close(app)
-  })
+  useEnv(t, { GROQ_API_KEY: 'test-key-not-real', AI_BASE_URL: 'http://127.0.0.1:1' })
+  const app = await startApp(t)
 
   const response = await postChat(app, { message: 'قداش عندي ملفات؟', context })
   const data = await response.json()
@@ -194,12 +181,8 @@ test('an unreachable provider reports a network error', async (t) => {
 })
 
 test('malformed requests are rejected without calling the provider', async (t) => {
-  const restore = withEnv({ GROQ_API_KEY: 'test-key-not-real' })
-  const app = await startApp()
-  t.after(async () => {
-    restore()
-    await close(app)
-  })
+  useEnv(t, { GROQ_API_KEY: 'test-key-not-real' })
+  const app = await startApp(t)
 
   const broken = await postChat(app, '{not json')
   assert.equal(broken.status, 400)
@@ -213,14 +196,9 @@ test('malformed requests are rejected without calling the provider', async (t) =
 })
 
 test('the assistant endpoint never returns the provider key to the browser', async (t) => {
-  const stub = await startStub(() => ({ status: 200, payload: { choices: [{ message: { content: 'تمام' } }] } }))
-  const restore = withEnv({ GROQ_API_KEY: 'super-secret-key', AI_BASE_URL: stub.url })
-  const app = await startApp()
-  t.after(async () => {
-    restore()
-    await stub.stop()
-    await close(app)
-  })
+  const stub = await startStub(t, () => ({ status: 200, payload: { choices: [{ message: { content: 'تمام' } }] } }))
+  useEnv(t, { GROQ_API_KEY: 'super-secret-key', AI_BASE_URL: stub.url })
+  const app = await startApp(t)
 
   const response = await postChat(app, { message: 'سلام', context })
   const raw = await response.text()
