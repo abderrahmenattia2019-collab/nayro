@@ -489,6 +489,51 @@
   letter-spacing: 0.02em;
 }
 
+/* Confirmation buttons for a destructive rule-based action (delete). */
+.msg-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.msg-action-confirm,
+.msg-action-cancel {
+  padding: 6px 12px;
+  border-radius: 9px;
+  border: 1px solid transparent;
+  font-size: 12px;
+  font-weight: 600;
+  font-family: inherit;
+  cursor: pointer;
+  transition: background 0.15s ease, opacity 0.15s ease;
+}
+
+.msg-action-confirm {
+  background: #e0574f;
+  color: #fff;
+}
+
+.msg-action-confirm:hover:not(:disabled) {
+  background: #c9463f;
+}
+
+.msg-action-cancel {
+  background: rgba(255, 255, 255, 0.08);
+  border-color: rgba(255, 255, 255, 0.14);
+  color: var(--text, #e8ecf3);
+}
+
+.msg-action-cancel:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.14);
+}
+
+.msg-action-confirm:disabled,
+.msg-action-cancel:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
 @media (max-width: 640px) {
   .chat-options {
     justify-content: flex-start;

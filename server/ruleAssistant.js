@@ -1387,7 +1387,7 @@ export function answerQuestion({ message, data, dataPresent = true } = {}) {
       reply = answerEventsWeek(snapshot)
       break
     case 'events_by_date':
-      reply = answerEventsForDate(snapshot, detected.params.date, `نهار ${formatLongIso(detected.params.date)}`)
+      reply = answerEventsForDate(snapshot, detected.params.date, 'نهار')
       break
     case 'events_search':
       reply = answerEventsSearch(snapshot, detected.params.tokens)
