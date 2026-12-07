@@ -203,10 +203,12 @@ function hostOf(url) {
 }
 
 /**
- * Groq returns citations and executed tool results in a few shapes; normalize
- * them to a short list of safe http(s) links the browser can render.
+ * Groq returns citations and executed tool results in several shapes
+ * (message.citations, message.annotations[].url_citation, executed_tools[]
+ * with search_results arrays or { results: [...] } wrappers). Walk them all and
+ * keep only safe http(s) links, deduped and capped.
  */
-function normalizeSources(messagePayload) {
+function normalizeSources(...payloads) {
   const collected = []
   const push = (title, url) => {
     const clean = String(url || '').trim()
@@ -220,16 +222,31 @@ function normalizeSources(messagePayload) {
     collected.push({ title: clip(title, 90) || hostOf(clean) || clean, url: clean })
   }
 
-  for (const citation of asArray(messagePayload?.citations)) {
-    if (typeof citation === 'string') push('', citation)
-    else push(citation?.title, citation?.url || citation?.link)
+  const CONTAINERS = ['results', 'search_results', 'citations', 'annotations', 'sources', 'hits']
+  const walk = (node, depth = 0) => {
+    if (!node || depth > 6 || collected.length >= MAX_SOURCES * 4) return
+    if (Array.isArray(node)) {
+      for (const item of node) walk(item, depth + 1)
+      return
+    }
+    if (typeof node !== 'object') return
+
+    // OpenAI/Groq style annotation wrappers.
+    for (const key of ['url_citation', 'citation', 'source']) {
+      if (node[key] && typeof node[key] === 'object') walk(node[key], depth + 1)
+    }
+
+    const url = node.url || node.link || node.uri || node.href
+    if (typeof url === 'string' && /^https?:\/\//i.test(url.trim())) {
+      push(node.title || node.name || node.heading || '', url)
+    }
+
+    for (const key of CONTAINERS) {
+      if (node[key]) walk(node[key], depth + 1)
+    }
   }
 
-  for (const tool of asArray(messagePayload?.executed_tools)) {
-    for (const hit of asArray(tool?.search_results)) push(hit?.title, hit?.url || hit?.link)
-    for (const hit of asArray(tool?.results)) push(hit?.title, hit?.url || hit?.link)
-  }
-
+  for (const payload of payloads) walk(payload)
   return collected.slice(0, MAX_SOURCES)
 }
 
@@ -405,7 +422,7 @@ async function handleAssistantChat(req, res) {
   const reply = stripCitationMarkers(messagePayload.content)
   if (!reply) return sendJson(res, ERRORS.empty_reply.status, fail('empty_reply'))
 
-  const sources = normalizeSources(messagePayload)
+  const sources = normalizeSources(messagePayload, result.data)
   const searchUsed =
     sources.length > 0 ||
     asArray(messagePayload.executed_tools).some((tool) => /search/i.test(String(tool?.type || '')))
@@ -415,7 +432,13 @@ async function handleAssistantChat(req, res) {
     reply,
     model: config.model,
     sources,
-    search: { requested: wantsSearch, used: searchUsed, unavailable: searchUnavailable },
+    search: {
+      requested: wantsSearch,
+      used: searchUsed,
+      unavailable: searchUnavailable,
+      // Search ran but the provider returned no linkable sources.
+      sourcesMissing: searchUsed && sources.length === 0,
+    },
   })
 }
 
