@@ -17,7 +17,9 @@ function readTasks() {
     const raw = window.localStorage.getItem(TASKS_KEY)
     if (!raw) return sampleTasks
     const parsed = JSON.parse(raw)
-    return Array.isArray(parsed) && parsed.length ? parsed : sampleTasks
+    // An empty array is a real state (the user deleted every task) — only a
+    // missing or unreadable store falls back to the sample tasks.
+    return Array.isArray(parsed) ? parsed : sampleTasks
   } catch {
     return sampleTasks
   }

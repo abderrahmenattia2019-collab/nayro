@@ -327,3 +327,21 @@
     gap: 10px;
   }
 }
+
+/* Per-event actions in the day panel (local add/edit/delete, no AI involved) */
+.day-event-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  margin-inline-start: 6px;
+}
+
+.day-event-actions .icon-btn {
+  width: 28px;
+  height: 28px;
+}
+
+.day-event-actions .icon-btn.is-danger:hover {
+  color: #ff8f8f;
+  background: rgba(255, 92, 92, 0.12);
+}
