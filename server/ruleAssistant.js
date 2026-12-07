@@ -331,6 +331,7 @@ const STOP_WORDS = new Set(
     ...V.tomorrow,
     ...V.week,
     ...V.summary,
+    ...V.done,
     // filler / connectors / pronouns
     'من',
     'تع',
@@ -629,7 +630,7 @@ export function detectIntent(message, data) {
   if (hasAny(normalised, V.web)) return null
 
   const hasTasks = hasAny(normalised, V.taskNoun)
-  const hasEvents = hasAny(normalised, V.eventNoun)
+  const hasEvents = hasAny(normalised, V.eventNoun) || hasWord(normalised, V.eventWord)
   const hasFiles = hasAny(normalised, V.fileNoun)
   const hasCount = hasWord(normalised, V.count)
   const wantsToday = hasAny(normalised, V.today)
@@ -684,6 +685,17 @@ export function detectIntent(message, data) {
   }
   if (wantsToday && (hasTasks || hasEvents) && !hasCount && !hasAny(normalised, V.deadline)) {
     return { intent: 'daily_overview', params: {} }
+  }
+  // A bare "what do I have tomorrow?" is still an overview, just for tomorrow.
+  if (
+    wantsTomorrow &&
+    !hasTasks &&
+    !hasEvents &&
+    !hasFiles &&
+    !hasCount &&
+    !hasAny(normalised, V.deadline)
+  ) {
+    return { intent: 'daily_overview', params: { date: addDaysIso(data.today, 1) } }
   }
 
   // ---- files ---------------------------------------------------------------
@@ -743,15 +755,16 @@ export function detectIntent(message, data) {
  * Answer builders
  * ------------------------------------------------------------------ */
 
-function answerDailyOverview(data) {
+function answerDailyOverview(data, date = data.today) {
   const { today } = data
-  const todayTasks = data.tasks.filter((task) => task.due === today).sort(sortByTimeThenTitle)
+  const target = isValidIso(date) ? date : today
+  const todayTasks = data.tasks.filter((task) => task.due === target).sort(sortByTimeThenTitle)
   const doneToday = todayTasks.filter((task) => task.done)
   const pendingToday = todayTasks.filter((task) => !task.done)
   const overdue = data.tasks.filter((task) => isOverdue(task, today))
-  const todayEvents = data.events.filter((event) => event.date === today).sort(sortByTimeThenTitle)
+  const todayEvents = data.events.filter((event) => event.date === target).sort(sortByTimeThenTitle)
 
-  const lines = [`ملخّص ${formatLongIso(today)}:`]
+  const lines = [`ملخّص ${formatLongIso(target)}:`]
 
   if (todayTasks.length === 0) {
     lines.push('• ما فماش مهام مسجّلة بآخر أجل اليوم.')
@@ -773,12 +786,12 @@ function answerDailyOverview(data) {
     if (todayEvents.length > 5) lines.push(`  • و ${todayEvents.length - 5} مواعيد أخرى.`)
   }
 
-  if (overdue.length > 0) {
+  if (target === today && overdue.length > 0) {
     lines.push(`⚠️ عندك ${taskLabel(overdue.length)} فاتت آجالها و مازالت ما تكمّلتش.`)
   }
 
   if (todayTasks.length === 0 && todayEvents.length === 0) {
-    return `ملخّص ${formatLongIso(today)}:\nما فماش مهام ولا مواعيد مسجّلين لليوم. نهارك حر 🌿`
+    return `ملخّص ${formatLongIso(target)}:\nما فماش مهام ولا مواعيد مسجّلين ${target === today ? 'لليوم' : `لـ ${relativeLabel(target, today)}`}. نهارك حر 🌿`
   }
 
   lines.push('تحب نرتّبلك أولويات اليوم؟ اكتب: كيفاش ننظّم نهاري؟')
@@ -1126,7 +1139,7 @@ function answerHelp() {
  * Actions
  * ------------------------------------------------------------------ */
 
-function actionReplyCreate(params) {
+function actionReplyCreate(params, data) {
   const missing = []
   if (!params.title) missing.push('اسم المهمة')
   if (missing.length > 0) {
@@ -1139,7 +1152,8 @@ function actionReplyCreate(params) {
   }
 
   const due = params.due || ''
-  const when = due ? `آخر أجل ${relativeLabel(due, due)}` : 'بلا تاريخ آخر أجل'
+  // Compare against the real "today", never the due date itself.
+  const when = due ? `آخر أجل ${relativeLabel(due, data?.today || due)}` : 'بلا تاريخ آخر أجل'
   return {
     intent: 'task_create',
     clarification: false,
@@ -1184,7 +1198,7 @@ function resolveSingleTask(data, tokens, { done } = {}) {
 }
 
 function buildAction(intent, data, params) {
-  if (intent === 'task_create') return actionReplyCreate(params)
+  if (intent === 'task_create') return actionReplyCreate(params, data)
 
   if (intent === 'task_complete') {
     const resolved = resolveSingleTask(data, params.tokens, { done: true })
@@ -1312,7 +1326,7 @@ export function answerQuestion({ message, data, dataPresent = true } = {}) {
       reply = answerHelp()
       break
     case 'daily_overview':
-      reply = answerDailyOverview(snapshot)
+      reply = answerDailyOverview(snapshot, detected.params?.date)
       break
     case 'daily_plan':
       reply = answerDailyPlan(snapshot)
