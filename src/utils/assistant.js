@@ -57,6 +57,44 @@ export function buildAssistantContext({ tasks = [], events = [], files = [], fol
   }
 }
 
+/**
+ * Machine-readable snapshot for the server-side rule engine. Unlike
+ * `buildAssistantContext` (readable labels for the model) this keeps the raw
+ * values — real priorities, real ids, full records — so the deterministic
+ * answers can be checked against the store and actions can target a task.
+ * Only the caller's own records are ever included.
+ */
+export function buildRuleSnapshot({ tasks = [], events = [], files = [], folders = [] } = {}) {
+  return {
+    today: todayISO(),
+    // The browser's own offset, so the server computes ranges in the user's
+    // local calendar instead of the server's timezone.
+    timezoneOffsetMinutes: new Date().getTimezoneOffset(),
+    tasks: tasks.slice(0, 300).map((task) => ({
+      id: task.id,
+      title: task.title,
+      priority: task.priority,
+      due: task.due,
+      time: task.time,
+      done: Boolean(task.done),
+    })),
+    events: events.slice(0, 300).map((event) => ({
+      id: event.id,
+      title: event.title,
+      date: event.date,
+      time: event.time,
+      place: event.place,
+    })),
+    files: files.slice(0, 600).map((file) => ({
+      id: file.id,
+      name: file.name,
+      folderId: file.folderId,
+      updated: file.updated,
+    })),
+    folders: folders.slice(0, 60).map((folder) => ({ id: folder.id, name: folder.name })),
+  }
+}
+
 class AssistantError extends Error {
   constructor(message, { code, status, details } = {}) {
     super(message)
@@ -102,6 +140,8 @@ export async function generateReply(text, context, history = [], options = {}) {
       body: JSON.stringify({
         message,
         context,
+        // The caller's own records for the rule-based answers (no model).
+        data: options.data || undefined,
         history,
         searchMode,
         language: options.language || undefined,
