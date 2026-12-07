@@ -59,9 +59,11 @@ export function normalizeText(input) {
   let text = String(input ?? '')
   text = text.replace(/[\u0660-\u0669]/g, (digit) => String(digit.charCodeAt(0) - 0x0660))
   text = text.replace(/[\u06f0-\u06f9]/g, (digit) => String(digit.charCodeAt(0) - 0x06f0))
-  text = text.replace(/[\u064b-\u065f\u0670]/g, '')
   text = text.replace(/\u0640/g, '')
-  text = text.normalize('NFKD').replace(/[\u0300-\u036f]/g, '')
+  // Decompose FIRST, then drop every mark. NFKD turns أ/آ/إ into alef + a
+  // combining hamza/maddah; if those marks survive they become spaces and
+  // split words (أحدث → «ا حدث», آخر → «ا خر»).
+  text = text.normalize('NFKD').replace(/[\u0300-\u036f\u064b-\u065f\u0670\u06d6-\u06ed]/g, '')
   text = text
     .replace(/[أإآٱ]/g, 'ا')
     .replace(/ى/g, 'ي')
@@ -230,7 +232,20 @@ export function sanitizeData(raw) {
 
 const V = {
   taskNoun: ['مهمه', 'مهام', 'مهامات', 'تاسك', 'تسك', 'task', 'مهمتي', 'مهامي'],
-  eventNoun: ['موعد', 'مواعيد', 'رانديفو', 'اجتماع', 'اجتماعات', 'اجنده', 'event', 'agenda', 'meeting'],
+  eventNoun: [
+    'موعد',
+    'مواعيد',
+    'رانديفو',
+    'اجتماع',
+    'اجتماعات',
+    'اجنده',
+    'تقويم',
+    'كالندريه',
+    'event',
+    'agenda',
+    'meeting',
+  ],
+  eventWord: ['حدث', 'احداث'],
   fileNoun: ['ملف', 'ملفات', 'وثيقه', 'وثائق', 'مستند', 'مستندات', 'فيشيه', 'file', 'document'],
   count: ['قداش', 'قداه', 'شحال', 'عدد', 'كميه', 'combien', 'how many', 'كم'],
   pending: [
@@ -248,7 +263,18 @@ const V = {
     'ما تكمليتش',
     'ماتكمليتش',
   ],
-  done: ['تكم', 'مكمله', 'مكمل', 'انجز', 'done', 'completed', 'منجزه', 'خلصتها'],
+  done: [
+    'تكم',
+    'مكمله',
+    'مكمل',
+    'كملت',
+    'كملتها',
+    'انجز',
+    'done',
+    'completed',
+    'منجزه',
+    'خلصتها',
+  ],
   highPriority: ['عاليه', 'مستعجله', 'urgent', 'high', 'ضروري', 'اولويه عاليه', 'مهم برشا'],
   overdue: ['متاخره', 'متاخر', 'فاتت', 'فاتو', 'فاتني', 'overdue', 'late', 'تجاوزت', 'عدات', 'فاوت'],
   deadline: [
@@ -401,15 +427,43 @@ const STOP_WORDS = new Set(
   ].map(normalizeText),
 )
 
+/**
+ * Strips the Arabic definite article and the common conjunction/preposition
+ * prefixes, so «التقرير» matches a record called «تقرير المشروع».
+ */
+const AR_PREFIXES = ['وال', 'بال', 'كال', 'فال', 'ال']
+
+const stem = (word) => {
+  let result = String(word ?? '')
+  for (const prefix of AR_PREFIXES) {
+    if (result.startsWith(prefix) && result.length - prefix.length >= 3) {
+      result = result.slice(prefix.length)
+      break
+    }
+  }
+  return result
+}
+
+const isStopWord = (token) => STOP_WORDS.has(token) || STOP_WORDS.has(stem(token))
+
 /** Tokens of a message that can be used as a search keyword. */
 export function queryTokens(message) {
   return tokensOf(normalizeText(message)).filter(
-    (token) => token.length >= 2 && !STOP_WORDS.has(token) && !/^\d+$/.test(token),
+    (token) => token.length >= 2 && !isStopWord(token) && !/^\d+$/.test(token),
   )
 }
 
-const matchesRecord = (recordNormalised, tokens) =>
-  tokens.some((token) => token.length >= 3 && recordNormalised.includes(token))
+const matchesRecord = (recordNormalised, tokens) => {
+  const recordWords = tokensOf(recordNormalised)
+  const recordStems = recordWords.map(stem)
+  return tokens.some((token) => {
+    const needle = stem(token)
+    if (needle.length < 3) return false
+    if (recordStems.includes(needle)) return true
+    if (recordStems.some((word) => word.startsWith(needle))) return true
+    return recordNormalised.includes(needle)
+  })
+}
 
 const normalisedTitle = (title) => normalizeText(title).replace(/\s+/g, ' ')
 
