@@ -1,10 +1,10 @@
 /**
- * Local demo assistant.
- * It answers from the data already loaded in the app — no network call,
- * no API key, no paid service. Swap `generateReply` with a real provider later.
+ * NAYRO assistant client.
+ *
+ * The browser never talks to the AI provider and never sees an API key:
+ * `generateReply` posts to the server endpoint /api/assistant/chat, which
+ * holds the secret and calls the model.
  */
-import { formatShortDate, relativeDay, sortByDateAndTime, todayISO } from './date.js'
-import { PRIORITIES } from '../data/sampleData.js'
 
 export const QUICK_PROMPTS = [
   'شنوة عندي اليوم؟',
@@ -14,103 +14,89 @@ export const QUICK_PROMPTS = [
   'كيفاش ننظّم نهاري؟',
 ]
 
-const listTasks = (tasks, limit = 4) =>
-  tasks
-    .slice(0, limit)
-    .map((task) => `• ${task.title}${task.time ? ` (${task.time})` : ''} — أولوية ${
-      PRIORITIES[task.priority]?.label || 'متوسطة'
-    }`)
-    .join('\n')
+export const PRIORITY_LABELS = { high: 'عالية', medium: 'متوسطة', low: 'ضعيفة' }
 
-const countLine = (tasks) => {
-  const pending = tasks.filter((t) => !t.done).length
-  const done = tasks.filter((t) => t.done).length
-  return `عندك ${pending} مهمة باقية و ${done} مكمّلة.`
+const todayISO = () => {
+  const now = new Date()
+  const month = String(now.getMonth() + 1).padStart(2, '0')
+  const day = String(now.getDate()).padStart(2, '0')
+  return `${now.getFullYear()}-${month}-${day}`
 }
 
-export function generateReply(rawInput, context) {
-  const text = String(rawInput || '').trim()
-  const lower = text.toLowerCase()
-  const has = (...keys) => keys.some((key) => lower.includes(key))
-  const { tasks = [], events = [], files = [], folders = [] } = context || {}
+const byDateAndTime = (a, b) =>
+  `${a.date || ''} ${a.time || ''}`.localeCompare(`${b.date || ''} ${b.time || ''}`)
 
-  if (!text) return 'اكتبلي حاجة صغيرة و أنا نعاونك بيها 🙂'
+/** Compact snapshot of the user's data that the server can safely forward to the model. */
+export function buildAssistantContext({ tasks = [], events = [], files = [], folders = [] } = {}) {
+  const pendingFirst = [...tasks].sort((a, b) => Number(a.done) - Number(b.done))
+  const folderCounts = folders.map((folder) => ({
+    name: folder.name,
+    count: files.filter((file) => file.folderId === folder.id).length,
+  }))
 
-  if (has('سلام', 'أهلا', 'اهلا', 'هلا', 'صباح', 'مسا', 'بونجور', 'عسلامة', 'أهلاً')) {
-    return `أهلا بيك 👋\nأنا نايرو، مساعدك الشخصي.\n${countLine(
-      tasks,
-    )}\nنجم نعاونك تنظّم نهارك، نجاوبك على المهام و المواعيد، ولا نلوجلك في الملفات. شنوة تحب تبدا بيه؟`
+  return {
+    today: todayISO(),
+    tasks: pendingFirst.map((task) => ({
+      title: task.title,
+      priority: PRIORITY_LABELS[task.priority] || 'متوسطة',
+      due: task.due,
+      time: task.time,
+      category: task.category,
+      done: Boolean(task.done),
+    })),
+    events: [...events]
+      .filter((event) => (event.date || '') >= todayISO())
+      .sort(byDateAndTime)
+      .map((event) => ({
+        title: event.title,
+        date: event.date,
+        time: event.time,
+        place: event.place,
+      })),
+    files: { total: files.length, folders: folderCounts },
+  }
+}
+
+class AssistantError extends Error {
+  constructor(message, { code, status } = {}) {
+    super(message)
+    this.name = 'AssistantError'
+    this.code = code || 'unknown'
+    this.status = status || 0
+  }
+}
+
+const OFFLINE_MESSAGE =
+  'ما نجمناش نوصلو للسيرفر تع نايرو. تحقّق من الاتصال بالإنترنت و عاود جرّب.'
+
+/**
+ * Ask the model through the server endpoint.
+ * @returns {Promise<string>} the assistant reply text
+ * @throws {AssistantError} with a Tunisian-Arabic message ready to display
+ */
+export async function generateReply(text, context, history = []) {
+  const message = String(text || '').trim()
+  if (!message) return ''
+
+  let response
+  try {
+    response = await fetch('/api/assistant/chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ message, context, history }),
+    })
+  } catch {
+    throw new AssistantError(OFFLINE_MESSAGE, { code: 'offline' })
   }
 
-  if (has('مهم', 'مهام', 'تاسك', 'todo')) {
-    const pending = tasks.filter((t) => !t.done)
-    if (!pending.length) return 'برافو! ما فماش مهام باقية 🎉\nتحب نزيدلك مهمة جديدة؟ أمشي للقائمة تع المهام و اضغط "زيد مهمة".'
-    return `هاذي المهام اللي باقية عليك (${pending.length}):\n${listTasks(
-      pending,
-      6,
-    )}\n\nتحب تبدا بأول واحدة؟ تنجم تكمّلها من صفحة المهام.`
+  const data = await response.json().catch(() => null)
+
+  if (!response.ok || !data?.ok) {
+    throw new AssistantError(data?.error?.message || OFFLINE_MESSAGE, {
+      code: data?.error?.code,
+      status: response.status,
+    })
   }
 
-  if (has('موعد', 'مواعيد', 'أجندة', 'اجندة', 'برنامج', 'نهار', 'يومي', 'يوم')) {
-    const today = todayISO()
-    const todayEvents = events.filter((e) => e.date === today).sort(sortByDateAndTime)
-    const todayTasks = tasks.filter((t) => t.due === today && !t.done)
-
-    if (!todayEvents.length && !todayTasks.length) {
-      return 'اليوم ما فماش مواعيد ولا مهام مسجّلة.\nنهار خالي — فرصة ترتاح ولا تزيد حاجة جديدة في التقويم 🙂'
-    }
-
-    const parts = ['هاذي نظرة على نهارك اليوم:']
-    if (todayEvents.length) {
-      parts.push(
-        `\n📅 المواعيد (${todayEvents.length}):`,
-        ...todayEvents.map((e) => `• ${e.time} — ${e.title}${e.place ? ` (${e.place})` : ''}`),
-      )
-    }
-    if (todayTasks.length) {
-      parts.push(`\n✅ المهام (${todayTasks.length}):`, ...todayTasks.map((t) => `• ${t.title}`))
-    }
-    parts.push('\nنصيحة: خلّي المواعيد الثقيلة في الصباح و خلي المسا للراحة 🌙')
-    return parts.join('\n')
-  }
-
-  if (has('أسبوع', 'اسبوع', 'تقويم', 'شهر', 'جاي', 'قادم')) {
-    const upcoming = events
-      .filter((e) => e.date >= todayISO())
-      .sort(sortByDateAndTime)
-      .slice(0, 5)
-    if (!upcoming.length) return 'ما فماش مواعيد جاية في التقويم. تحب تزيد واحد؟'
-    return `هاذي أقرب المواعيد الجاية:\n${upcoming
-      .map((e) => `• ${relativeDay(e.date)} (${formatShortDate(e.date)}) ${e.time} — ${e.title}`)
-      .join('\n')}\n\nكل شي موجود في صفحة التقويم.`
-  }
-
-  if (has('ملف', 'ملفات', 'مجلد', 'وثائق', 'صور')) {
-    const totalSize = files.reduce((sum, file) => sum + (file.size || 0), 0)
-    const biggest = [...files].sort((a, b) => b.size - a.size)[0]
-    return `عندك ${files.length} ملف في ${folders.length} مجلد، الحجم الجملي حوالي ${(
-      totalSize / 1024 / 1024
-    ).toFixed(1)} مغ.\n${
-      biggest ? `أكبر ملف هو "${biggest.name}".` : ''
-    }\nتنجم تلوج على أي ملف من صفحة الملفات.`
-  }
-
-  if (has('زيد', 'أضف', 'اضف', 'سجّل', 'سجل')) {
-    return 'باش تزيد حاجة جديدة:\n1) أمشي لصفحة "المهام" و اضغط "زيد مهمة".\n2) اكتب العنوان، الأولوية و التاريخ.\n3) اضغط "زيد المهمة" و تلقاها في القائمة توّا.\n\n(النسخة الأولى ما تنجمش تزيد من الشات، أما هذا جاي في التحديث الجاي 💡)'
-  }
-
-  if (has('كمّل', 'كمل', 'مكملة', 'مكمّلة', 'تقدم', 'تقدّم')) {
-    const done = tasks.filter((t) => t.done).length
-    const total = tasks.length
-    const pct = total ? Math.round((done / total) * 100) : 0
-    return `تقدّمك اليوم: ${done} من ${total} مهمة (${pct}%).\n${
-      pct >= 70 ? 'برافو، نهار منتج! 🔥' : 'مازال شوية، كمّل وحدة وحدة و تفرح 💪'
-    }`
-  }
-
-  if (has('شكرا', 'شكراً', 'يعيشك', 'مرسي', 'ثانكس')) {
-    return 'يعيشك! 🌿\nأنا هنا وقت ما تحتاجني — تنجم تسألني على المهام، المواعيد ولا الملفات.'
-  }
-
-  return `ما فهمتش بالضبط، أما نجم نعاونك في:\n• المهام و الأولويات\n• مواعيد اليوم و الأسبوع\n• تنظيم الملفات\n• نصائح باش تنظّم نهارك\n\nجرّب مثلاً: "شنوة عندي اليوم؟" ولا "قداش فمّا مهام باقية؟"`
+  return data.reply
 }

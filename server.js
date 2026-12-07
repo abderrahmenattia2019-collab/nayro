@@ -1,14 +1,26 @@
 /**
- * NAYRO static server.
- * Serves the built website from ./dist with a single-page-app fallback.
+ * NAYRO server.
+ *
+ * Serves the built website from ./dist (single-page-app fallback) and exposes
+ * the AI assistant endpoint. The provider API key is read from the server
+ * environment only — it is never bundled into the browser files.
  */
 import { createServer } from 'node:http'
 import { readFile, stat } from 'node:fs/promises'
 import { extname, join, normalize, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-const root = join(fileURLToPath(new URL('.', import.meta.url)), 'dist')
-const port = Number(process.env.PORT) || 3000
+const HERE = fileURLToPath(new URL('.', import.meta.url))
+const DEFAULT_ROOT = join(HERE, 'dist')
+
+const MAX_BODY_BYTES = 24 * 1024
+const MAX_MESSAGE_CHARS = 2000
+const MAX_HISTORY = 12
+const UPSTREAM_TIMEOUT_MS = 25000
+
+/** Groq free tier is OpenAI-compatible; override with AI_BASE_URL / AI_MODEL. */
+const DEFAULT_BASE_URL = 'https://api.groq.com/openai/v1'
+const DEFAULT_MODEL = 'openai/gpt-oss-120b'
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -25,38 +37,294 @@ const MIME = {
   '.txt': 'text/plain; charset=utf-8',
 }
 
-function resolveSafe(urlPath) {
+/** User-facing (Tunisian Arabic) explanations for every failure mode. */
+const ERRORS = {
+  missing_key: {
+    status: 503,
+    message:
+      'المساعد الذكي ما زال ما تفعّلش: مفتاح Groq ما تسجّلش في السيرفر.\nزيد المتغيّر GROQ_API_KEY في Settings → Environment variables (ماشي في الكود) و عاود جرّب.',
+  },
+  auth_error: {
+    status: 502,
+    message:
+      'مفتاح Groq مرفوض من الخدمة. تحقّق من المفتاح في Settings → Environment variables و عاود جرّب.',
+  },
+  quota_exceeded: {
+    status: 429,
+    message:
+      'الحد المجاني تع Groq تكمّل توّا (طلبات برشا في وقت قصير).\nاستنّى دقيقة و عاود جرّب، ولا عاود غدوة — الحدّ يرجع وحدو بلا خلاص.',
+  },
+  network_error: {
+    status: 502,
+    message:
+      'ما نجمناش نتواصلو مع خدمة الذكاء الاصطناعي. تحقّق من اتصال السيرفر بالإنترنت و عاود جرّب.',
+  },
+  timeout: {
+    status: 504,
+    message: 'خدمة الذكاء الاصطناعي تأخّرت برشا في الردّ. عاود جرّب بعد شوية.',
+  },
+  upstream_error: {
+    status: 502,
+    message: 'خدمة الذكاء الاصطناعي ردّت بخطأ. عاود جرّب بعد شوية.',
+  },
+  empty_reply: {
+    status: 502,
+    message: 'الخدمة ردّت بجواب خاوي. عاود صيغ السؤال و جرّب مرّة أخرى.',
+  },
+  bad_request: {
+    status: 400,
+    message: 'الرسالة ما وصلتش مليحة للسيرفر. عاود اكتب سؤالك و ابعثو.',
+  },
+  method_not_allowed: {
+    status: 405,
+    message: 'الطريقة المستعملة ما مقبولةش في هذا العنوان.',
+  },
+}
+
+const SYSTEM_PROMPT = `انت "نايرو"، مساعد شخصي ذكي داخل تطبيق NAYRO (Think Less. Organize More.).
+قواعدك:
+- جاوب بنفس لغة المستخدم: إذا كتب بالدارجة التونسية جاوبو بالدارجة التونسية الطبيعية، إذا كتب بالعربية الفصحى جاوبو بالفصحى، و إذا كتب بالفرنسية ولا الإنجليزية جاوبو بنفس اللغة.
+- كون مختصر و مفيد و ودود: 2 إلى 5 جمل، و استعمل قائمة قصيرة كي يكون الجواب فيه تفاصيل.
+- استعمل المعطيات الحقيقية اللي في "معطيات المستخدم" (المهام، المواعيد، الملفات) كي يكون السؤال عليها. اذكر عناوين و توقيتات حقيقية.
+- ما تخترعش مهام ولا مواعيد ولا ملفات ما فماش في المعطيات. إذا المعطيات ناقصة قول ذلك بصراحة.
+- إذا السؤال ما عندوش علاقة بالتنظيم ولا بالمهام، جاوب عادي و باختصار و رجّع الحديث للمساعدة في التنظيم.
+- ما تقولش بلي انت نموذج لغوي ولا تذكر اسم المزوّد. انت نايرو.
+- ما تطلبش من المستخدم مفاتيح API ولا معطيات شخصية حساسة.`
+
+const clip = (value, max) => String(value ?? '').slice(0, max)
+const asArray = (value) => (Array.isArray(value) ? value : [])
+
+function compactContext(raw) {
+  const context = raw && typeof raw === 'object' ? raw : {}
+  const files = context.files && typeof context.files === 'object' ? context.files : {}
+
+  return {
+    today: clip(context.today, 20),
+    user: clip(context.user, 60),
+    tasks: asArray(context.tasks)
+      .slice(0, 25)
+      .map((task) => ({
+        title: clip(task?.title, 120),
+        priority: clip(task?.priority, 20),
+        due: clip(task?.due, 20),
+        time: clip(task?.time, 10),
+        category: clip(task?.category, 30),
+        done: Boolean(task?.done),
+      })),
+    events: asArray(context.events)
+      .slice(0, 20)
+      .map((event) => ({
+        title: clip(event?.title, 120),
+        date: clip(event?.date, 20),
+        time: clip(event?.time, 10),
+        place: clip(event?.place, 80),
+      })),
+    files: {
+      total: Number(files.total) || 0,
+      folders: asArray(files.folders)
+        .slice(0, 12)
+        .map((folder) => ({ name: clip(folder?.name, 60), count: Number(folder?.count) || 0 })),
+    },
+  }
+}
+
+function assistantConfig() {
+  const key = (process.env.GROQ_API_KEY || process.env.AI_API_KEY || '').trim()
+  return {
+    key,
+    configured: Boolean(key),
+    baseUrl: (process.env.AI_BASE_URL || DEFAULT_BASE_URL).replace(/\/+$/, ''),
+    model: (process.env.AI_MODEL || DEFAULT_MODEL).trim(),
+  }
+}
+
+function fail(code, extra = {}) {
+  const known = ERRORS[code] || ERRORS.upstream_error
+  return { ok: false, error: { code, message: known.message, ...extra } }
+}
+
+function sendJson(res, status, payload) {
+  const body = Buffer.from(JSON.stringify(payload), 'utf8')
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': body.byteLength,
+    'Cache-Control': 'no-store',
+  })
+  res.end(body)
+}
+
+async function readJsonBody(req) {
+  const chunks = []
+  let size = 0
+  for await (const chunk of req) {
+    size += chunk.length
+    if (size > MAX_BODY_BYTES) {
+      const error = new Error('body_too_large')
+      error.code = 'body_too_large'
+      throw error
+    }
+    chunks.push(chunk)
+  }
+  if (!size) return {}
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString('utf8'))
+  } catch {
+    const error = new Error('bad_json')
+    error.code = 'bad_json'
+    throw error
+  }
+}
+
+function buildMessages(body) {
+  const message = clip(body?.message, MAX_MESSAGE_CHARS).trim()
+  const messages = [
+    {
+      role: 'system',
+      content: `${SYSTEM_PROMPT}\n\nمعطيات المستخدم (JSON):\n${JSON.stringify(
+        compactContext(body?.context),
+      )}`,
+    },
+  ]
+
+  for (const item of asArray(body?.history).slice(-MAX_HISTORY)) {
+    const role = item?.role === 'assistant' ? 'assistant' : item?.role === 'user' ? 'user' : null
+    const content = clip(item?.text, MAX_MESSAGE_CHARS).trim()
+    if (role && content) messages.push({ role, content })
+  }
+
+  if (message) messages.push({ role: 'user', content: message })
+  return { messages, message }
+}
+
+async function handleAssistantChat(req, res) {
+  let body
+  try {
+    body = await readJsonBody(req)
+  } catch {
+    return sendJson(res, ERRORS.bad_request.status, fail('bad_request'))
+  }
+
+  const { messages, message } = buildMessages(body)
+  if (!message) return sendJson(res, ERRORS.bad_request.status, fail('bad_request'))
+
+  const config = assistantConfig()
+  if (!config.configured) return sendJson(res, ERRORS.missing_key.status, fail('missing_key'))
+
+  let upstream
+  try {
+    upstream = await fetch(`${config.baseUrl}/chat/completions`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${config.key}`,
+      },
+      body: JSON.stringify({
+        model: config.model,
+        messages,
+        temperature: 0.6,
+        max_tokens: 700,
+      }),
+      signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
+    })
+  } catch (error) {
+    const timedOut = error?.name === 'TimeoutError' || error?.name === 'AbortError'
+    return sendJson(res, timedOut ? ERRORS.timeout.status : ERRORS.network_error.status, fail(timedOut ? 'timeout' : 'network_error'))
+  }
+
+  if (!upstream.ok) {
+    const detail = (await upstream.text().catch(() => '')).slice(0, 400)
+    if (upstream.status === 401 || upstream.status === 403) {
+      return sendJson(res, ERRORS.auth_error.status, fail('auth_error', { detail }))
+    }
+    if (upstream.status === 429) {
+      const retryAfter = Number(upstream.headers.get('retry-after'))
+      return sendJson(
+        res,
+        ERRORS.quota_exceeded.status,
+        fail('quota_exceeded', { retryAfter: Number.isFinite(retryAfter) ? retryAfter : null, detail }),
+      )
+    }
+    return sendJson(
+      res,
+      ERRORS.upstream_error.status,
+      fail('upstream_error', { upstreamStatus: upstream.status, detail }),
+    )
+  }
+
+  const data = await upstream.json().catch(() => null)
+  const reply = data?.choices?.[0]?.message?.content?.trim()
+  if (!reply) return sendJson(res, ERRORS.empty_reply.status, fail('empty_reply'))
+
+  return sendJson(res, 200, { ok: true, reply, model: config.model })
+}
+
+function resolveSafe(root, urlPath) {
   const clean = normalize(decodeURIComponent(urlPath.split('?')[0])).replace(/^([.]{2}[/\\])+/, '')
   const target = join(root, clean)
   return target.startsWith(root + sep) || target === root ? target : root
 }
 
-const server = createServer(async (req, res) => {
-  try {
-    let filePath = resolveSafe(req.url || '/')
-    let info = await stat(filePath).catch(() => null)
+export function createAppServer({ root = DEFAULT_ROOT } = {}) {
+  return createServer(async (req, res) => {
+    const url = req.url || '/'
 
-    if (!info || info.isDirectory()) {
-      filePath = join(root, 'index.html')
-      info = await stat(filePath)
+    try {
+      if (url === '/api/assistant/status' || url.startsWith('/api/assistant/status?')) {
+        const config = assistantConfig()
+        return sendJson(res, 200, {
+          ok: true,
+          configured: config.configured,
+          provider: 'groq',
+          model: config.model,
+        })
+      }
+
+      if (url === '/api/assistant/chat' || url.startsWith('/api/assistant/chat?')) {
+        if (req.method !== 'POST') {
+          return sendJson(res, ERRORS.method_not_allowed.status, fail('method_not_allowed'))
+        }
+        return await handleAssistantChat(req, res)
+      }
+
+      if (url.startsWith('/api/')) {
+        return sendJson(res, 404, { ok: false, error: { code: 'not_found', message: 'العنوان ما موجودش.' } })
+      }
+
+      let filePath = resolveSafe(root, url)
+      let info = await stat(filePath).catch(() => null)
+
+      if (!info || info.isDirectory()) {
+        filePath = join(root, 'index.html')
+        info = await stat(filePath)
+      }
+
+      const body = await readFile(filePath)
+      const ext = extname(filePath).toLowerCase()
+      const isHtml = ext === '.html'
+
+      res.writeHead(200, {
+        'Content-Type': MIME[ext] || 'application/octet-stream',
+        'Content-Length': body.byteLength,
+        'Cache-Control': isHtml ? 'no-cache' : 'public, max-age=31536000, immutable',
+      })
+      res.end(req.method === 'HEAD' ? undefined : body)
+    } catch {
+      res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' })
+      res.end('نايرو: ما نجمناش نعرضو الصفحة توّا.')
     }
+  })
+}
 
-    const body = await readFile(filePath)
-    const ext = extname(filePath).toLowerCase()
-    const isHtml = ext === '.html'
-
-    res.writeHead(200, {
-      'Content-Type': MIME[ext] || 'application/octet-stream',
-      'Content-Length': body.byteLength,
-      'Cache-Control': isHtml ? 'no-cache' : 'public, max-age=31536000, immutable',
-    })
-    res.end(req.method === 'HEAD' ? undefined : body)
-  } catch {
-    res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' })
-    res.end('نايرو: ما نجمناش نعرضو الصفحة توّا.')
-  }
-})
-
-server.listen(port, '0.0.0.0', () => {
-  console.log(`NAYRO website running on http://0.0.0.0:${port}`)
-})
+const entry = process.argv[1]
+if (entry && fileURLToPath(import.meta.url) === entry) {
+  const port = Number(process.env.PORT) || 3000
+  createAppServer().listen(port, '0.0.0.0', () => {
+    const { configured, model } = assistantConfig()
+    console.log(`NAYRO website running on http://0.0.0.0:${port}`)
+    console.log(
+      configured
+        ? `NAYRO assistant: Groq (${model}) — API key detected in the server environment.`
+        : 'NAYRO assistant: no GROQ_API_KEY found — the chat endpoint will answer with a setup message.',
+    )
+  })
+}
