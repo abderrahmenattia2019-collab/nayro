@@ -81,8 +81,13 @@ const hasAny = (normalised, phrases) => phrases.some((phrase) => normalised.incl
 
 /** True when the message contains one of these words as a whole word. */
 const hasWord = (normalised, words) => {
-  const set = new Set(tokensOf(normalised))
-  return words.some((word) => (word.includes(' ') ? normalised.includes(word) : set.has(word)))
+  const tokens = tokensOf(normalised)
+  const set = new Set(tokens)
+  const stemSet = new Set(tokens.map(stem))
+  return words.some((word) => {
+    if (word.includes(' ')) return normalised.includes(word)
+    return set.has(word) || stemSet.has(stem(word))
+  })
 }
 
 /* ------------------------------------------------------------------ *
@@ -246,6 +251,8 @@ const V = {
     'meeting',
   ],
   eventWord: ['حدث', 'احداث'],
+  // «ما كملتش» / «مازال» are negations of completion, never completion.
+  doneNegation: ['كملتش', 'ما كملت', 'ماكمله', 'ما مكمله', 'موش مكمله', 'مازال', 'مازالت', 'باقي', 'باقيه', 'ما تكم', 'ماتكم'],
   fileNoun: ['ملف', 'ملفات', 'وثيقه', 'وثائق', 'مستند', 'مستندات', 'فيشيه', 'file', 'document'],
   count: ['قداش', 'قداه', 'شحال', 'عدد', 'كميه', 'combien', 'how many', 'كم'],
   pending: [
@@ -256,6 +263,7 @@ const V = {
     'مازال',
     'مازالت',
     'ماكملتش',
+    'كملتش',
     'موش مكمله',
     'غير مكمله',
     'incomplete',
@@ -332,6 +340,7 @@ const STOP_WORDS = new Set(
     ...V.week,
     ...V.summary,
     ...V.done,
+    ...V.eventWord,
     // filler / connectors / pronouns
     'من',
     'تع',
@@ -540,7 +549,17 @@ function findFiles(data, tokens) {
 }
 
 /** Parses a date the user typed: ISO, "12 ديسمبر", or a weekday name. */
-function parseDateFromText(normalised, data) {
+function parseDateFromText(normalised, data, raw = '') {
+  // ISO dates keep their dashes in the RAW text — normalisation turns them into
+  // spaces, so match them before looking at the normalised form.
+  const rawIso = String(raw ?? '')
+    .replace(/[\u0660-\u0669]/g, (digit) => String(digit.charCodeAt(0) - 0x0660))
+    .match(/(\d{4})-(\d{1,2})-(\d{1,2})/)
+  if (rawIso) {
+    const candidate = `${rawIso[1]}-${rawIso[2].padStart(2, '0')}-${rawIso[3].padStart(2, '0')}`
+    if (isValidIso(candidate)) return candidate
+  }
+
   const iso = normalised.match(/\b(\d{4})-(\d{2})-(\d{2})\b/)
   if (iso && isValidIso(iso[0])) return iso[0]
 
@@ -638,7 +657,7 @@ export function detectIntent(message, data) {
   const wantsWeek = hasAny(normalised, V.week)
 
   const tokens = queryTokens(message)
-  const dateInText = parseDateFromText(normalised, data)
+  const dateInText = parseDateFromText(normalised, data, message)
 
   // ---- capabilities / help -------------------------------------------------
   if (hasAny(normalised, V.help)) return { intent: 'help', params: {} }
@@ -669,7 +688,7 @@ export function detectIntent(message, data) {
     return { intent: 'task_complete', params: { tokens } }
   }
 
-  if (hasAny(normalised, V.edit) && hasTasks && tokens.length > 0) {
+  if (hasAny(normalised, V.edit) && tokens.length > 0 && (hasTasks || dateInText)) {
     return { intent: 'task_reschedule', params: { tokens, due: dateInText } }
   }
 
@@ -686,7 +705,6 @@ export function detectIntent(message, data) {
   if (wantsToday && (hasTasks || hasEvents) && !hasCount && !hasAny(normalised, V.deadline)) {
     return { intent: 'daily_overview', params: {} }
   }
-  // A bare "what do I have tomorrow?" is still an overview, just for tomorrow.
   if (
     wantsTomorrow &&
     !hasTasks &&
@@ -730,7 +748,7 @@ export function detectIntent(message, data) {
   if (hasAny(normalised, V.overdue)) return { intent: 'tasks_overdue', params: {} }
   if (hasAny(normalised, V.highPriority)) return { intent: 'tasks_high_priority', params: {} }
 
-  if (hasAny(normalised, V.done) && tokens.length > 0) {
+  if (hasAny(normalised, V.done) && !hasAny(normalised, V.doneNegation) && tokens.length > 0) {
     return { intent: 'task_status', params: { tokens } }
   }
 
@@ -957,20 +975,25 @@ function answerEventsWeek(data) {
 }
 
 function answerNextEvent(data) {
-  const { iso: nowIso, minutes: nowMinutes } = nowFor(data)
+  // Reference date is the snapshot's local "today" (what the user sees); the
+  // clock only matters for same-day ordering, and only when that day is really
+  // today — otherwise a snapshot taken on another date would look empty.
+  const now = nowFor(data)
+  const reference = data.today
+  const sameDay = reference === now.iso
   const upcoming = data.events
     .filter((event) => {
-      if (event.date > nowIso) return true
-      if (event.date < nowIso) return false
-      if (!event.time) return true
+      if (event.date > reference) return true
+      if (event.date < reference) return false
+      if (!event.time || !sameDay) return true
       const start = timeToMinutes(event.time)
-      return start === null ? true : start >= nowMinutes
+      return start === null ? true : start >= now.minutes
     })
     .sort((a, b) => `${a.date} ${a.time || '00:00'}`.localeCompare(`${b.date} ${b.time || '00:00'}`))
 
   if (upcoming.length === 0) return 'ما فماش مواعيد جايّة مسجّلة في الأجندة.'
   const next = upcoming[0]
-  const when = next.date === data.today ? 'اليوم' : relativeLabel(next.date, data.today)
+  const when = next.date === reference ? 'اليوم' : relativeLabel(next.date, reference)
   return `أقرب موعد: «${next.title}» — ${when}${next.time ? ` على ${next.time}` : ' (بلا توقيت مسجّل)'}${next.place ? ` في ${next.place}` : ''}.`
 }
 
@@ -1048,7 +1071,9 @@ function answerFilesRecent(data) {
     .slice(0, 5)
   const lines = ['آخر الملفات اللي تزادو/تبدّلو:']
   for (const file of recent) {
-    lines.push(`• ${file.name}${file.updated ? ` — ${formatIso(file.updated)} (${relativeLabel(file.updated, data.today)})` : ' — بلا تاريخ مسجّل'}`)
+    lines.push(
+      `• ${file.name}${file.updated ? ` — ${relativeLabel(file.updated, data.today)}` : ' — بلا تاريخ مسجّل'}`,
+    )
   }
   lines.push('نقرا الأسماء و التواريخ فقط — ما نقراوش محتوى الملفات.')
   return bullets(lines)
