@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import Icon from '../components/Icon.jsx'
 import { CURRENT_USER } from '../data/sampleData.js'
 import { useAppData } from '../state/AppDataContext.jsx'
-import { generateReply, QUICK_PROMPTS } from '../utils/assistant.js'
+import { buildAssistantContext, generateReply, QUICK_PROMPTS } from '../utils/assistant.js'
 import { initials } from '../utils/format.js'
 import './Assistant.css'
 
@@ -23,35 +23,87 @@ const WELCOME = {
     'أهلا بيك في نايرو 👋\nأنا مساعدك الشخصي. نجم نجاوبك على المهام، المواعيد و الملفات اللي عندك.\nجرّب تسألني: "شنوة عندي اليوم؟" ولا اضغط على واحد من الاقتراحات تحت.',
 }
 
+const STATUS_TEXT = {
+  ready: 'متصل · ذكاء اصطناعي',
+  missing: 'المفتاح ما تسجّلش في السيرفر',
+  unknown: 'جاري التحقّق…',
+}
+
 export default function Assistant() {
   const { tasks, events, files, folders } = useAppData()
   const [messages, setMessages] = useState([{ ...WELCOME, time: clockNow() }])
   const [input, setInput] = useState('')
   const [typing, setTyping] = useState(false)
+  const [status, setStatus] = useState('unknown')
   const listRef = useRef(null)
-  const timerRef = useRef(null)
+  const aliveRef = useRef(true)
+
+  useEffect(() => {
+    aliveRef.current = true
+    return () => {
+      aliveRef.current = false
+    }
+  }, [])
 
   useEffect(() => {
     const node = listRef.current
     if (node) node.scrollTop = node.scrollHeight
   }, [messages, typing])
 
-  useEffect(() => () => clearTimeout(timerRef.current), [])
+  useEffect(() => {
+    let cancelled = false
+    fetch('/api/assistant/status')
+      .then((response) => (response.ok ? response.json() : null))
+      .then((data) => {
+        if (!cancelled) setStatus(data?.configured ? 'ready' : 'missing')
+      })
+      .catch(() => {
+        if (!cancelled) setStatus('unknown')
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [])
 
-  const send = (rawText) => {
+  const send = async (rawText) => {
     const text = String(rawText ?? input).trim()
     if (!text || typing) return
 
-    const userMessage = { id: nextId(), role: 'user', text, time: clockNow() }
-    setMessages((prev) => [...prev, userMessage])
+    const history = messages
+      .filter((message) => !message.tone)
+      .slice(-10)
+      .map((message) => ({ role: message.role, text: message.text }))
+
+    setMessages((prev) => [...prev, { id: nextId(), role: 'user', text, time: clockNow() }])
     setInput('')
     setTyping(true)
 
-    timerRef.current = setTimeout(() => {
-      const reply = generateReply(text, { tasks, events, files, folders })
+    try {
+      const reply = await generateReply(
+        text,
+        buildAssistantContext({ tasks, events, files, folders }),
+        history,
+      )
+      if (!aliveRef.current) return
       setMessages((prev) => [...prev, { id: nextId(), role: 'assistant', text: reply, time: clockNow() }])
-      setTyping(false)
-    }, 650)
+      setStatus('ready')
+    } catch (error) {
+      if (!aliveRef.current) return
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: nextId(),
+          role: 'assistant',
+          tone: 'error',
+          retryText: text,
+          text: error?.message || 'ما نجمناش نجاوبو توّا. عاود جرّب.',
+          time: clockNow(),
+        },
+      ])
+      if (error?.code === 'missing_key') setStatus('missing')
+    } finally {
+      if (aliveRef.current) setTyping(false)
+    }
   }
 
   const handleSubmit = (event) => {
@@ -67,7 +119,6 @@ export default function Assistant() {
   }
 
   const clearChat = () => {
-    clearTimeout(timerRef.current)
     setTyping(false)
     setMessages([{ ...WELCOME, time: clockNow() }])
   }
@@ -78,7 +129,7 @@ export default function Assistant() {
         <div>
           <p className="eyebrow">
             <Icon name="sparkles" size={15} />
-            مساعد محلي · بلا أي مفتاح API
+            مساعد ذكي · نموذج حقيقي عبر السيرفر
           </p>
           <h1>المساعد الذكي</h1>
           <p className="subtitle">اسأل على مهامك و مواعيدك، و نايرو يجاوبك من المعطيات اللي عندك في التطبيق.</p>
@@ -100,8 +151,8 @@ export default function Assistant() {
             <div>
               <strong>نايرو</strong>
               <span className="chat-status">
-                <i className="status-dot" />
-                متصل · نسخة تجريبية
+                <i className={`status-dot${status === 'missing' ? ' is-warn' : ''}`} />
+                {STATUS_TEXT[status] || STATUS_TEXT.unknown}
               </span>
             </div>
           </div>
@@ -118,8 +169,19 @@ export default function Assistant() {
                   initials(CURRENT_USER.name)
                 )}
               </span>
-              <div className="msg-bubble">
+              <div className={`msg-bubble${message.tone === 'error' ? ' is-error' : ''}`}>
                 <p className="msg-text">{message.text}</p>
+                {message.tone === 'error' && message.retryText && (
+                  <button
+                    type="button"
+                    className="msg-retry"
+                    onClick={() => send(message.retryText)}
+                    disabled={typing}
+                  >
+                    <Icon name="refresh" size={13} />
+                    عاود جرّب
+                  </button>
+                )}
                 <span className="msg-time">{message.time}</span>
               </div>
             </div>
