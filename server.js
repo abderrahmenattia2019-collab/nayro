@@ -14,11 +14,14 @@ import { fileURLToPath } from 'node:url'
 
 import { searchSearxng, searxConfig } from './server/searxng.js'
 import { createHistoryStore, StoreError } from './server/historyStore.js'
+import { answerQuestion } from './server/ruleAssistant.js'
 
 const HERE = fileURLToPath(new URL('.', import.meta.url))
 const DEFAULT_ROOT = join(HERE, 'dist')
 
-const MAX_BODY_BYTES = 24 * 1024
+// Raised from 24KB: the chat request now also carries the caller's own data
+// snapshot (tasks/events/files) so the rule engine can answer without a model.
+const MAX_BODY_BYTES = 96 * 1024
 const MAX_MESSAGE_CHARS = 2000
 const MAX_HISTORY = 12
 const UPSTREAM_TIMEOUT_MS = 25000
@@ -559,6 +562,33 @@ async function handleAssistantChat(req, res) {
   // Record the turn first: the conversation id is returned even when the model
   // call fails, so a retry continues the same conversation.
   const turn = await startTurn(req, res, body, message)
+
+  // Deterministic answers from the caller's OWN data come first: they need no
+  // model, so they keep working when the key is missing, the free quota is
+  // exhausted or the provider is unreachable. Unsupported questions fall
+  // through to the model below.
+  const ruleAnswer = answerQuestion({
+    message,
+    data: body?.data,
+    dataPresent: body?.data !== undefined && body?.data !== null,
+  })
+
+  if (ruleAnswer.handled) {
+    return sendJson(res, 200, {
+      ok: true,
+      mode: 'rules',
+      intent: ruleAnswer.intent,
+      reply: ruleAnswer.reply,
+      clarification: Boolean(ruleAnswer.clarification),
+      // A proposed write. The client applies it and only reports success once
+      // the store confirms; deletions also require explicit confirmation.
+      action: ruleAnswer.action || null,
+      ruleMeta: ruleAnswer.meta || {},
+      sources: [],
+      search: { requested: false, used: false, unavailable: false, sourcesMissing: false },
+      ...(await finishTurn(turn, { reply: ruleAnswer.reply })),
+    })
+  }
 
   const config = assistantConfig()
   if (!config.configured) return sendJson(res, ERRORS.missing_key.status, fail('missing_key'))
