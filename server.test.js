@@ -355,7 +355,86 @@ test('a refused search on an explicit lookup is reported instead of invented', a
   assert.equal(data.ok, false)
   assert.equal(data.error.code, 'search_unavailable')
   assert.match(data.error.message, /البحث في الويب/)
-  assert.equal(stub.seen.length, 1, 'no silent retry that would answer without sources')
+  assert.equal(stub.seen.length, 2, 'one nudge retry, never an answer without sources')
+  assert.equal(stub.seen[1].body.tool_choice, 'required', 'retry still requires search')
+  assert.equal(stub.seen[1].body.tools[0].type, 'browser_search')
+})
+
+test('a model that skips the search tool is nudged once and still returns sources', async (t) => {
+  let call = 0
+  const stub = await startStub(t, () => {
+    call += 1
+    return call === 1
+      ? {
+          status: 400,
+          payload: {
+            error: {
+              message: 'Tool choice is required, but model did not call a tool',
+              code: 'tool_use_failed',
+            },
+          },
+        }
+      : {
+          status: 200,
+          payload: {
+            choices: [
+              {
+                message: {
+                  content: 'آخر الأخبار التونسية اليوم 【1】',
+                  citations: ['https://www.tunisnow.tn/'],
+                },
+              },
+            ],
+          },
+        }
+  })
+  useEnv(t, { GROQ_API_KEY: 'test-key-not-real', AI_BASE_URL: stub.url })
+  const app = await startApp(t)
+
+  const response = await postChat(app, {
+    message: 'ابحث لي في الويب على آخر أخبار تونس اليوم',
+    context,
+  })
+  const data = await response.json()
+
+  assert.equal(response.status, 200)
+  assert.equal(data.ok, true)
+  assert.equal(data.search.used, true)
+  assert.equal(data.sources.length, 1)
+  assert.match(data.sources[0].url, /tunisnow\.tn/)
+  assert.ok(!data.reply.includes('【'), 'citation markers are stripped from the reply')
+  assert.equal(stub.seen.length, 2, 'exactly one nudge')
+  assert.match(
+    stub.seen[1].body.messages[0].content,
+    /browser_search/,
+    'the nudge tells the model to call the tool',
+  )
+})
+
+test('a model that keeps skipping the tool reports search unavailable instead of inventing', async (t) => {
+  const stub = await startStub(t, () => ({
+    status: 400,
+    payload: {
+      error: {
+        message: 'Tool choice is required, but model did not call a tool',
+        code: 'tool_use_failed',
+      },
+    },
+  }))
+  useEnv(t, { GROQ_API_KEY: 'test-key-not-real', AI_BASE_URL: stub.url })
+  const app = await startApp(t)
+
+  const response = await postChat(app, {
+    message: 'ابحث لي في الويب على آخر أخبار تونس اليوم',
+    context,
+  })
+  const data = await response.json()
+
+  assert.equal(response.status, 503)
+  assert.equal(data.ok, false)
+  assert.equal(data.error.code, 'search_unavailable')
+  assert.match(data.error.message, /البحث في الويب/)
+  assert.equal(stub.seen.length, 2, 'nudged exactly once, then reported honestly')
 })
 
 test('a refused search on an ordinary question keeps chat working and says search is off', async (t) => {
