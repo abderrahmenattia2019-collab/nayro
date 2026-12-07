@@ -70,8 +70,9 @@ const OFFLINE_MESSAGE =
   'ما نجمناش نوصلو للسيرفر تع نايرو. تحقّق من الاتصال بالإنترنت و عاود جرّب.'
 
 /**
- * Ask the model through the server endpoint.
- * @returns {Promise<string>} the assistant reply text
+ * Ask the model through the server endpoint. The server decides whether to use
+ * Groq's built-in browser search and returns the sources it cited.
+ * @returns {Promise<{reply: string, sources: Array<{title: string, url: string}>, search: {requested: boolean, used: boolean, unavailable: boolean}}>}
  * @throws {AssistantError} with a Tunisian-Arabic message ready to display
  */
 export async function generateReply(text, context, history = []) {
@@ -98,5 +99,13 @@ export async function generateReply(text, context, history = []) {
     })
   }
 
-  return data.reply
+  return {
+    reply: data.reply,
+    sources: Array.isArray(data.sources) ? data.sources : [],
+    search: {
+      requested: Boolean(data.search?.requested),
+      used: Boolean(data.search?.used),
+      unavailable: Boolean(data.search?.unavailable),
+    },
+  }
 }

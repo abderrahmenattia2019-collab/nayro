@@ -79,13 +79,23 @@ export default function Assistant() {
     setTyping(true)
 
     try {
-      const reply = await generateReply(
+      const result = await generateReply(
         text,
         buildAssistantContext({ tasks, events, files, folders }),
         history,
       )
       if (!aliveRef.current) return
-      setMessages((prev) => [...prev, { id: nextId(), role: 'assistant', text: reply, time: clockNow() }])
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: nextId(),
+          role: 'assistant',
+          text: result.reply,
+          sources: result.sources,
+          search: result.search,
+          time: clockNow(),
+        },
+      ])
       setStatus('ready')
     } catch (error) {
       if (!aliveRef.current) return
@@ -132,7 +142,10 @@ export default function Assistant() {
             مساعد ذكي · نموذج حقيقي عبر السيرفر
           </p>
           <h1>المساعد الذكي</h1>
-          <p className="subtitle">اسأل على مهامك و مواعيدك، و نايرو يجاوبك من المعطيات اللي عندك في التطبيق.</p>
+          <p className="subtitle">
+            اسأل على مهامك و مواعيدك، و نايرو يجاوبك من المعطيات اللي عندك في التطبيق — و ينجم يقلّب في الويب
+            كي تحتاج معطيات حديثة، و يعطيك الروابط.
+          </p>
         </div>
         <div className="page-actions">
           <button type="button" className="btn btn-ghost" onClick={clearChat}>
@@ -171,6 +184,36 @@ export default function Assistant() {
               </span>
               <div className={`msg-bubble${message.tone === 'error' ? ' is-error' : ''}`}>
                 <p className="msg-text">{message.text}</p>
+
+                {message.sources?.length > 0 && (
+                  <div className="msg-sources">
+                    <span className="msg-sources-title">المصادر</span>
+                    <ul>
+                      {message.sources.map((source, index) => (
+                        <li key={source.url}>
+                          <a href={source.url} target="_blank" rel="noopener noreferrer">
+                            <span className="msg-source-index">{index + 1}</span>
+                            <span className="msg-source-label">{source.title}</span>
+                          </a>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
+                {message.search?.used && (
+                  <span className="msg-search-badge">
+                    بحث في الويب · {message.sources?.length || 0} مصدر
+                  </span>
+                )}
+
+                {message.search?.unavailable && (
+                  <p className="msg-note">البحث في الويب ما تفعّلش توّا، فالجواب هذا من معطيات التطبيق فقط.</p>
+                )}
+
+                {message.search?.requested && !message.search.used && !message.search.unavailable && (
+                  <p className="msg-note">ما لقيناش مصادر في الويب لهذا السؤال، و ما نعرضولكش روابط مخترعة.</p>
+                )}
                 {message.tone === 'error' && message.retryText && (
                   <button
                     type="button"

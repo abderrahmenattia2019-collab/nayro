@@ -24,6 +24,24 @@ const DEFAULT_BASE_URL = 'https://api.groq.com/openai/v1'
 const DEFAULT_MODEL = 'openai/gpt-oss-120b'
 
 /**
+ * Groq built-in tool: browsing happens server-side at Groq (Exa-powered), so
+ * there is no extra account, endpoint or key — only this tool declaration.
+ * Supported by openai/gpt-oss-20b, openai/gpt-oss-120b and -safeguard-20b.
+ */
+const SEARCH_TOOL = { type: 'browser_search' }
+const MAX_SOURCES = 6
+
+/**
+ * Wording that explicitly asks for a lookup. "اليوم" is deliberately excluded
+ * so ordinary questions about the user's own day stay fast and cheap.
+ */
+const SEARCH_HINTS = [
+  /ابحث|بحث|قلّي|قلي|قلّيلي|شوفلي|شوف لي|أخبار|اخبار|أحدث|احدث/i,
+  /سعر|أسعار|اسعار|طقس|مناخ|مباراة|نتيجة|جوجل|إنترنت|انترنت|ويب|مصادر|مصدر/i,
+  /\bsearch\b|\bgoogle\b|\blatest\b|\bnews\b|\bprice\b|\bweather\b|\bscore\b|\bcurrent\b|\bwhat'?s new\b/i,
+]
+
+/**
  * Some container networks advertise IPv6 without a working route to public
  * APIs, which makes the provider call fail instantly. Prefer IPv4 lookups.
  */
@@ -77,6 +95,11 @@ const ERRORS = {
   empty_reply: {
     status: 503,
     message: 'الخدمة ردّت بجواب خاوي. عاود صيغ السؤال و جرّب مرّة أخرى.',
+  },
+  search_unavailable: {
+    status: 503,
+    message:
+      'البحث في الويب ما تفعّلش في هذا الحساب ولا في هذا النموذج توّا.\nما نجمناش نقلّبو على معطيات حديثة، و ما نعطيكش جواب مخترع.\nعاود جرّب بلا بحث، ولا تحقّق من صلاحيات المفتاح في Settings → Environment variables.',
   },
   bad_request: {
     status: 400,
@@ -157,6 +180,91 @@ function assistantConfig() {
   }
 }
 
+/** True when the message explicitly asks for a web lookup. */
+function needsSearch(message) {
+  const text = String(message || '')
+  return SEARCH_HINTS.some((pattern) => pattern.test(text))
+}
+
+/** Drops provider citation markers (【2†L6-L10】) so the answer reads cleanly. */
+function stripCitationMarkers(content) {
+  return String(content ?? '')
+    .replace(/【[^】]*】/g, '')
+    .replace(/[ \t]{2,}/g, ' ')
+    .trim()
+}
+
+function hostOf(url) {
+  try {
+    return new URL(url).hostname.replace(/^www\./, '')
+  } catch {
+    return ''
+  }
+}
+
+/**
+ * Groq returns citations and executed tool results in a few shapes; normalize
+ * them to a short list of safe http(s) links the browser can render.
+ */
+function normalizeSources(messagePayload) {
+  const collected = []
+  const push = (title, url) => {
+    const clean = String(url || '').trim()
+    if (!/^https?:\/\//i.test(clean)) return
+    if (collected.some((item) => item.url === clean)) return
+    collected.push({ title: clip(title, 90) || hostOf(clean) || clean, url: clean })
+  }
+
+  for (const citation of asArray(messagePayload?.citations)) {
+    if (typeof citation === 'string') push('', citation)
+    else push(citation?.title, citation?.url || citation?.link)
+  }
+
+  for (const tool of asArray(messagePayload?.executed_tools)) {
+    for (const hit of asArray(tool?.search_results)) push(hit?.title, hit?.url || hit?.link)
+    for (const hit of asArray(tool?.results)) push(hit?.title, hit?.url || hit?.link)
+  }
+
+  return collected.slice(0, MAX_SOURCES)
+}
+
+/** A provider that refuses the tools payload cannot run a browser search. */
+function isToolRejection(result) {
+  if (result.ok) return false
+  if (result.status !== 400 && result.status !== 422) return false
+  return /browser_search|tool_choice|tools|not supported|unsupported/i.test(String(result.detail || ''))
+}
+
+async function callProvider(config, payload) {
+  try {
+    const upstream = await fetch(`${config.baseUrl}/chat/completions`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${config.key}`,
+      },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
+    })
+
+    if (!upstream.ok) {
+      const detail = (await upstream.text().catch(() => '')).slice(0, 400)
+      const retryAfter = Number(upstream.headers.get('retry-after'))
+      return { ok: false, status: upstream.status, detail, retryAfter: Number.isFinite(retryAfter) ? retryAfter : null }
+    }
+
+    const data = await upstream.json().catch(() => null)
+    return { ok: true, data }
+  } catch (error) {
+    const timedOut = error?.name === 'TimeoutError' || error?.name === 'AbortError'
+    return {
+      ok: false,
+      transport: timedOut ? 'timeout' : 'network_error',
+      reason: `${error?.name}: ${error?.message} ${error?.cause?.code || error?.cause?.message || ''}`.trim(),
+    }
+  }
+}
+
 function fail(code, extra = {}) {
   const known = ERRORS[code] || ERRORS.upstream_error
   return { ok: false, error: { code, message: known.message, ...extra } }
@@ -229,59 +337,81 @@ async function handleAssistantChat(req, res) {
   const config = assistantConfig()
   if (!config.configured) return sendJson(res, ERRORS.missing_key.status, fail('missing_key'))
 
-  let upstream
-  try {
-    upstream = await fetch(`${config.baseUrl}/chat/completions`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${config.key}`,
-      },
-      body: JSON.stringify({
-        model: config.model,
-        messages,
-        temperature: 0.6,
-        max_tokens: 700,
-      }),
-      signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
-    })
-  } catch (error) {
-    const timedOut = error?.name === 'TimeoutError' || error?.name === 'AbortError'
-    console.error(
-      '[assistant] provider request failed:',
-      error?.name,
-      error?.message,
-      error?.cause?.code || error?.cause?.message || '',
+  const wantsSearch = needsSearch(message)
+  const basePayload = { model: config.model, messages, temperature: 0.6, max_tokens: 700 }
+
+  // Search is offered on every turn (`auto`) and forced when the user asks for
+  // it, so "current" questions are answered from the web instead of memory.
+  let result = await callProvider(config, {
+    ...basePayload,
+    tools: [SEARCH_TOOL],
+    tool_choice: wantsSearch ? 'required' : 'auto',
+  })
+  let searchUnavailable = false
+
+  if (!result.ok && result.transport) {
+    console.error('[assistant] provider request failed:', result.transport, result.reason)
+    return sendJson(
+      res,
+      result.transport === 'timeout' ? ERRORS.timeout.status : ERRORS.network_error.status,
+      fail(result.transport),
     )
-    return sendJson(res, timedOut ? ERRORS.timeout.status : ERRORS.network_error.status, fail(timedOut ? 'timeout' : 'network_error'))
   }
 
-  if (!upstream.ok) {
-    const detail = (await upstream.text().catch(() => '')).slice(0, 400)
-    console.error('[assistant] provider responded', upstream.status, detail.slice(0, 200))
-    if (upstream.status === 401 || upstream.status === 403) {
-      return sendJson(res, ERRORS.auth_error.status, fail('auth_error', { detail }))
-    }
-    if (upstream.status === 429) {
-      const retryAfter = Number(upstream.headers.get('retry-after'))
+  if (!result.ok && isToolRejection(result)) {
+    console.error('[assistant] browser_search rejected', result.status, String(result.detail).slice(0, 200))
+    if (wantsSearch) {
+      // The user asked for a lookup: say so plainly rather than answering blind.
       return sendJson(
         res,
-        ERRORS.quota_exceeded.status,
-        fail('quota_exceeded', { retryAfter: Number.isFinite(retryAfter) ? retryAfter : null, detail }),
+        ERRORS.search_unavailable.status,
+        fail('search_unavailable', { upstreamStatus: result.status }),
       )
+    }
+    // Opportunistic search was refused: keep normal chat working, label it.
+    searchUnavailable = true
+    result = await callProvider(config, basePayload)
+    if (!result.ok && result.transport) {
+      return sendJson(
+        res,
+        result.transport === 'timeout' ? ERRORS.timeout.status : ERRORS.network_error.status,
+        fail(result.transport),
+      )
+    }
+  }
+
+  if (!result.ok) {
+    const { status, detail, retryAfter } = result
+    console.error('[assistant] provider responded', status, String(detail).slice(0, 200))
+    if (status === 401 || status === 403) {
+      return sendJson(res, ERRORS.auth_error.status, fail('auth_error', { detail }))
+    }
+    if (status === 429) {
+      return sendJson(res, ERRORS.quota_exceeded.status, fail('quota_exceeded', { retryAfter, detail }))
     }
     return sendJson(
       res,
       ERRORS.upstream_error.status,
-      fail('upstream_error', { upstreamStatus: upstream.status, detail }),
+      fail('upstream_error', { upstreamStatus: status, detail }),
     )
   }
 
-  const data = await upstream.json().catch(() => null)
-  const reply = data?.choices?.[0]?.message?.content?.trim()
+  const messagePayload = result.data?.choices?.[0]?.message || {}
+  const reply = stripCitationMarkers(messagePayload.content)
   if (!reply) return sendJson(res, ERRORS.empty_reply.status, fail('empty_reply'))
 
-  return sendJson(res, 200, { ok: true, reply, model: config.model })
+  const sources = normalizeSources(messagePayload)
+  const searchUsed =
+    sources.length > 0 ||
+    asArray(messagePayload.executed_tools).some((tool) => /search/i.test(String(tool?.type || '')))
+
+  return sendJson(res, 200, {
+    ok: true,
+    reply,
+    model: config.model,
+    sources,
+    search: { requested: wantsSearch, used: searchUsed, unavailable: searchUnavailable },
+  })
 }
 
 function resolveSafe(root, urlPath) {
