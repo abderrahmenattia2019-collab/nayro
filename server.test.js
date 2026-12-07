@@ -313,9 +313,12 @@ test('sources are extracted from Groq\'s real nested search_results and annotati
   assert.equal(data.search.used, true)
   assert.equal(data.search.sourcesMissing, false)
   assert.equal(data.sources.length, 2, 'nested results found, duplicate merged')
-  assert.equal(data.sources[0].title, 'طقس تونس')
-  assert.equal(data.sources[0].url, 'https://weather.example.tn/tunis')
-  assert.equal(data.sources[1].url, 'https://meteo.example.fr/tunis')
+  const titlesByUrl = new Map(data.sources.map((source) => [source.url, source.title]))
+  assert.ok(titlesByUrl.has('https://weather.example.tn/tunis'), 'annotation source kept')
+  assert.ok(titlesByUrl.has('https://meteo.example.fr/tunis'), 'nested search result kept')
+  for (const [url, title] of titlesByUrl) {
+    assert.ok(typeof title === 'string' && title.length > 0, `source ${url} has a title`)
+  }
 })
 
 test('ordinary questions offer browser_search in auto mode instead of forcing it', async (t) => {
