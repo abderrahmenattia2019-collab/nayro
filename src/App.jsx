@@ -1,4 +1,5 @@
 import { useCallback, useState } from 'react'
+import ErrorBoundary from './components/ErrorBoundary.jsx'
 import Sidebar from './components/Sidebar.jsx'
 import MobileTopbar from './components/MobileTopbar.jsx'
 import Toast from './components/Toast.jsx'
@@ -39,7 +40,11 @@ export default function App() {
         <main className="main">
           <MobileTopbar title={currentLabel} onMenu={() => setDrawerOpen(true)} />
           <div className="page" key={view}>
-            <Page onNavigate={navigate} />
+            {/* Keyed by view: a page error stays inside that page, and switching
+                page clears it. Non-AI pages keep working whatever the Assistant does. */}
+            <ErrorBoundary key={view} name={currentLabel} onHome={() => navigate('dashboard')}>
+              <Page onNavigate={navigate} />
+            </ErrorBoundary>
           </div>
         </main>
         <Toast />
