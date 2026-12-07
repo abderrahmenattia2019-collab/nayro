@@ -5,6 +5,7 @@
  * the AI assistant endpoint. The provider API key is read from the server
  * environment only — it is never bundled into the browser files.
  */
+import { randomBytes } from 'node:crypto'
 import { createServer } from 'node:http'
 import { readFile, stat } from 'node:fs/promises'
 import { setDefaultResultOrder } from 'node:dns'
@@ -12,6 +13,7 @@ import { extname, join, normalize, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { searchSearxng, searxConfig } from './server/searxng.js'
+import { createHistoryStore, StoreError } from './server/historyStore.js'
 
 const HERE = fileURLToPath(new URL('.', import.meta.url))
 const DEFAULT_ROOT = join(HERE, 'dist')
@@ -546,12 +548,16 @@ async function handleAssistantChat(req, res) {
   const { messages, message } = buildMessages(body, { forceSearch: wantsSearch })
   if (!message) return sendJson(res, ERRORS.bad_request.status, fail('bad_request'))
 
+  // Record the turn first: the conversation id is returned even when the model
+  // call fails, so a retry continues the same conversation.
+  const turn = await startTurn(req, res, body, message)
+
   const config = assistantConfig()
   if (!config.configured) return sendJson(res, ERRORS.missing_key.status, fail('missing_key'))
 
   // Multi-engine mode retrieves with SearXNG first, then asks the model only
   // to summarise those results.
-  if (searchMode === 'multi') return await handleMultiSearchChat(res, { body, message, config })
+  if (searchMode === 'multi') return await handleMultiSearchChat(res, { body, message, config, turn })
 
   const basePayload = { model: config.model, messages, temperature: 0.6, max_tokens: 700 }
   const searchAllowed = searchMode !== 'off'
@@ -644,28 +650,31 @@ async function handleAssistantChat(req, res) {
     sources.length > 0 ||
     asArray(messagePayload.executed_tools).some((tool) => /search/i.test(String(tool?.type || '')))
 
+  const search = {
+    mode: searchMode,
+    provider: 'groq_browser_search',
+    requested: searchAllowed && wantsSearch,
+    used: searchAllowed && searchUsed,
+    unavailable: searchUnavailable,
+    // Search ran but the provider returned no linkable sources.
+    sourcesMissing: searchAllowed && searchUsed && sources.length === 0,
+    fallback: false,
+    fallbackReason: null,
+    enginesQueried: [],
+    enginesUsed: [],
+    enginesFailed: [],
+    enginesMissing: [],
+    allEnginesConfirmed: false,
+    resultsCount: sources.length,
+  }
+
   return sendJson(res, 200, {
     ok: true,
     reply,
     model: config.model,
     sources,
-    search: {
-      mode: searchMode,
-      provider: 'groq_browser_search',
-      requested: searchAllowed && wantsSearch,
-      used: searchAllowed && searchUsed,
-      unavailable: searchUnavailable,
-      // Search ran but the provider returned no linkable sources.
-      sourcesMissing: searchAllowed && searchUsed && sources.length === 0,
-      fallback: false,
-      fallbackReason: null,
-      enginesQueried: [],
-      enginesUsed: [],
-      enginesFailed: [],
-      enginesMissing: [],
-      allEnginesConfirmed: false,
-      resultsCount: sources.length,
-    },
+    search,
+    ...(await finishTurn(turn, { reply, sources, search })),
   })
 }
 
@@ -812,7 +821,7 @@ function buildGroundedMessages(body, search, language) {
  * If SearXNG is not configured or fails, the answer falls back to Groq browser
  * search and reports that clearly instead of pretending engines were searched.
  */
-async function handleMultiSearchChat(res, { body, message, config }) {
+async function handleMultiSearchChat(res, { body, message, config, turn }) {
   const searx = searxConfig()
   const language = String(body?.language || '').trim()
   const requestedEngines = asArray(body?.engines).slice(0, 8).map((name) => clip(name, 24))
@@ -866,6 +875,7 @@ async function handleMultiSearchChat(res, { body, message, config }) {
         allEnginesConfirmed: false,
         resultsCount: 0,
       },
+      ...(await finishTurn(turn, { reply: fallback.reply, sources: fallback.sources })),
     })
   }
 
@@ -909,6 +919,24 @@ async function handleMultiSearchChat(res, { body, message, config }) {
       resultsCount: search.results.length,
       tookMs: search.tookMs,
     },
+    ...(await finishTurn(turn, {
+      reply,
+      sources,
+      search: {
+        mode: 'multi',
+        provider: 'searxng',
+        requested: true,
+        used: search.results.length > 0,
+        sourcesMissing: sources.length === 0,
+        fallback: false,
+        fallbackReason: null,
+        enginesUsed: search.enginesUsed,
+        enginesFailed: search.enginesFailed,
+        enginesMissing: search.enginesMissing,
+        allEnginesConfirmed: search.allEnginesConfirmed,
+        resultsCount: search.results.length,
+      },
+    })),
   })
 }
 
@@ -966,6 +994,226 @@ async function handleSearch(req, res) {
   })
 }
 
+/* ------------------------------------------------------------------ *
+ * Persistent chat history
+ *
+ * Conversations live in a server-side store (see server/historyStore.js)
+ * and are scoped to the visitor's owner cookie, so one visitor can never
+ * read or delete another visitor's conversations. Conversation text is
+ * never kept in localStorage.
+ * ------------------------------------------------------------------ */
+
+const OWNER_COOKIE = 'nayro_uid'
+const OWNER_COOKIE_MAX_AGE = 60 * 60 * 24 * 365
+const OWNER_ID_RE = /^u_[a-f0-9]{8,64}$/
+const CONVERSATION_ID_RE = /^c_[a-z0-9]{8,40}$/
+
+let historyStorePromise = null
+let historyStoreKey = null
+
+/** One store per configuration, rebuilt if the environment changes. */
+function historyStore() {
+  const key = [
+    process.env.DATABASE_URL || '',
+    process.env.SUPABASE_DB_URL || '',
+    process.env.POSTGRES_URL || '',
+    process.env.DATA_DIR || '',
+  ].join('|')
+
+  if (!historyStorePromise || historyStoreKey !== key) {
+    historyStoreKey = key
+    const pending = createHistoryStore()
+    historyStorePromise = pending
+    // Do not cache a failed initialisation: a later request may succeed.
+    pending.catch(() => {
+      if (historyStorePromise === pending) historyStorePromise = null
+    })
+  }
+  return historyStorePromise
+}
+
+function readCookie(req, name) {
+  const header = req.headers?.cookie
+  if (!header) return null
+  for (const part of String(header).split(';')) {
+    const index = part.indexOf('=')
+    if (index === -1) continue
+    if (part.slice(0, index).trim() !== name) continue
+    try {
+      return decodeURIComponent(part.slice(index + 1).trim())
+    } catch {
+      return null
+    }
+  }
+  return null
+}
+
+/**
+ * Identity used for conversation ownership.
+ *
+ * NAYRO has no sign-in yet, so ownership is this browser's httpOnly cookie.
+ * When real authentication is added, resolve the signed-in user here and
+ * return that user's id — every store call is already scoped by it, so no
+ * other query needs to change.
+ */
+function resolveUserId(req) {
+  const existing = readCookie(req, OWNER_COOKIE)
+  if (existing && OWNER_ID_RE.test(existing)) return { id: existing, fresh: false }
+  return { id: `u_${randomBytes(16).toString('hex')}`, fresh: true }
+}
+
+function setOwnerCookie(res, userId) {
+  const cookie = `${OWNER_COOKIE}=${userId}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${OWNER_COOKIE_MAX_AGE}`
+  const current = res.getHeader('Set-Cookie')
+  res.setHeader('Set-Cookie', current ? [].concat(current, cookie) : cookie)
+}
+
+const CONVERSATION_NOT_FOUND = {
+  ok: false,
+  error: {
+    code: 'conversation_not_found',
+    message: 'المحادثة ما موجودةش ولا ما عندكش حقّ الوصول ليها.',
+  },
+}
+
+const HISTORY_UNAVAILABLE = {
+  ok: false,
+  error: {
+    code: 'history_unavailable',
+    message: 'سجل المحادثات غير متاح توّا (مشكل في التخزين). عاود جرّب بعد شوية.',
+  },
+}
+
+const conversationNotFound = (res) => sendJson(res, 404, CONVERSATION_NOT_FOUND)
+
+function sendStoreFailure(res, error) {
+  if (error instanceof StoreError && error.code === 'conversation_not_found') {
+    return conversationNotFound(res)
+  }
+  console.error('[history] storage failure:', error?.code || '', error?.message || error)
+  return sendJson(res, 503, HISTORY_UNAVAILABLE)
+}
+
+function conversationIdFromPath(pathname) {
+  const match = /^\/api\/conversations\/([^/]+)$/.exec(pathname)
+  if (!match) return null
+  let id
+  try {
+    id = decodeURIComponent(match[1])
+  } catch {
+    return null
+  }
+  return CONVERSATION_ID_RE.test(id) ? id : null
+}
+
+async function handleListConversations(req, res) {
+  const owner = resolveUserId(req)
+  if (owner.fresh) setOwnerCookie(res, owner.id)
+  try {
+    const store = await historyStore()
+    const conversations = await store.listConversations(owner.id)
+    return sendJson(res, 200, { ok: true, storage: store.describe(), conversations })
+  } catch (error) {
+    return sendStoreFailure(res, error)
+  }
+}
+
+async function handleGetConversation(req, res, id) {
+  const owner = resolveUserId(req)
+  if (owner.fresh) setOwnerCookie(res, owner.id)
+  try {
+    const store = await historyStore()
+    const conversation = await store.getConversation(owner.id, id)
+    // "Missing" and "belongs to someone else" answer identically, so the
+    // endpoint never confirms that another visitor's conversation exists.
+    if (!conversation) return conversationNotFound(res)
+    return sendJson(res, 200, { ok: true, conversation })
+  } catch (error) {
+    return sendStoreFailure(res, error)
+  }
+}
+
+async function handleDeleteConversation(req, res, id) {
+  const owner = resolveUserId(req)
+  try {
+    const store = await historyStore()
+    const removed = await store.deleteConversation(owner.id, id)
+    if (!removed) return conversationNotFound(res)
+    return sendJson(res, 200, { ok: true, deleted: id })
+  } catch (error) {
+    return sendStoreFailure(res, error)
+  }
+}
+
+/**
+ * Opens (or creates) this turn's conversation and records the user's message.
+ * A storage problem must never block the assistant's answer, so a failure
+ * degrades to an unsaved turn that the response reports honestly.
+ */
+async function startTurn(req, res, body, message) {
+  const owner = resolveUserId(req)
+  if (owner.fresh) setOwnerCookie(res, owner.id)
+
+  const requested = String(body?.conversationId || '').trim()
+  const requestedId = CONVERSATION_ID_RE.test(requested) ? requested : null
+
+  try {
+    const store = await historyStore()
+    let conversationId = null
+    let created = false
+
+    if (requestedId) {
+      const existing = await store.getConversation(owner.id, requestedId)
+      if (existing) conversationId = existing.id
+    }
+    if (!conversationId) {
+      const conversation = await store.createConversation(owner.id, { title: message })
+      conversationId = conversation.id
+      created = true
+    }
+
+    await store.appendMessage(owner.id, conversationId, { role: 'user', text: message })
+    // Sent even when the model call fails, so a retry continues this conversation.
+    res.setHeader('X-Conversation-Id', conversationId)
+    return { owner, conversationId, created, saved: true }
+  } catch (error) {
+    console.error('[history] could not save the user message:', error?.code || '', error?.message || error)
+    return { owner, conversationId: null, created: false, saved: false }
+  }
+}
+
+/** Records the assistant's answer and returns the conversation envelope. */
+async function finishTurn(turn, payload) {
+  if (!turn?.saved || !turn.conversationId) {
+    return { conversation: null, history: { saved: false, reason: 'storage_unavailable' } }
+  }
+  try {
+    const store = await historyStore()
+    await store.appendMessage(turn.owner.id, turn.conversationId, {
+      role: 'assistant',
+      text: payload.reply,
+      sources: Array.isArray(payload.sources) ? payload.sources : [],
+      search: payload.search || null,
+    })
+    const conversation = await store.getConversation(turn.owner.id, turn.conversationId)
+    return {
+      conversation: conversation
+        ? {
+            id: conversation.id,
+            title: conversation.title,
+            createdAt: conversation.createdAt,
+            updatedAt: conversation.updatedAt,
+            messageCount: conversation.messageCount,
+          }
+        : null,
+      history: { saved: true, created: turn.created },
+    }
+  } catch (error) {
+    console.error('[history] could not save the assistant reply:', error?.code || '', error?.message || error)
+    return { conversation: null, history: { saved: false, reason: 'storage_unavailable' } }
+  }
+}
+
 function resolveSafe(root, urlPath) {
   const clean = normalize(decodeURIComponent(urlPath.split('?')[0])).replace(/^([.]{2}[/\\])+/, '')
   const target = join(root, clean)
@@ -1004,6 +1252,21 @@ export function createAppServer({ root = DEFAULT_ROOT } = {}) {
           return sendJson(res, ERRORS.method_not_allowed.status, fail('method_not_allowed'))
         }
         return await handleAssistantChat(req, res)
+      }
+
+      if (url === '/api/conversations' || url.startsWith('/api/conversations?')) {
+        if (req.method !== 'GET') {
+          return sendJson(res, ERRORS.method_not_allowed.status, fail('method_not_allowed'))
+        }
+        return await handleListConversations(req, res)
+      }
+
+      if ((url.split('?')[0] || '').startsWith('/api/conversations/')) {
+        const id = conversationIdFromPath(url.split('?')[0])
+        if (!id) return conversationNotFound(res)
+        if (req.method === 'GET') return await handleGetConversation(req, res, id)
+        if (req.method === 'DELETE') return await handleDeleteConversation(req, res, id)
+        return sendJson(res, ERRORS.method_not_allowed.status, fail('method_not_allowed'))
       }
 
       if (url.startsWith('/api/')) {
