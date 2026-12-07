@@ -51,6 +51,14 @@ const SEARCH_HINTS = [
  */
 setDefaultResultOrder('ipv4first')
 
+/**
+ * The assistant shares this process with the website. A floating promise from an
+ * AI/search call must never take the whole app down: log it and keep serving.
+ */
+process.on('unhandledRejection', (reason) => {
+  console.error('[nayro] unhandled rejection (server stays up):', reason?.message || reason)
+})
+
 const MIME = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',

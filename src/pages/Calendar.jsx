@@ -1,5 +1,7 @@
 import { useMemo, useState } from 'react'
+import EventForm from '../components/EventForm.jsx'
 import Icon from '../components/Icon.jsx'
+import Modal from '../components/Modal.jsx'
 import { EVENT_TYPES, PRIORITIES } from '../data/sampleData.js'
 import { useAppData } from '../state/AppDataContext.jsx'
 import {
@@ -26,12 +28,14 @@ function groupByDate(list) {
 }
 
 export default function CalendarPage() {
-  const { events, tasks } = useAppData()
+  const { events, tasks, addEvent, updateEvent, deleteEvent } = useAppData()
   const [cursor, setCursor] = useState(() => {
     const now = new Date()
     return { year: now.getFullYear(), month: now.getMonth() }
   })
   const [selected, setSelected] = useState(todayISO())
+  const [modal, setModal] = useState(null)
+  const [toDelete, setToDelete] = useState(null)
 
   const cells = useMemo(() => buildMonthMatrix(cursor.year, cursor.month), [cursor])
   const eventsByDate = useMemo(() => groupByDate(events), [events])
@@ -57,6 +61,22 @@ export default function CalendarPage() {
     setSelected(todayISO())
   }
 
+  /** All event writes stay in the browser (AppDataContext + localStorage). */
+  const handleSubmit = (values) => {
+    if (modal?.mode === 'edit' && modal.event) {
+      updateEvent(modal.event.id, values)
+    } else {
+      addEvent(values)
+      setSelected(values.date)
+    }
+    setModal(null)
+  }
+
+  const confirmDelete = () => {
+    if (toDelete) deleteEvent(toDelete.id)
+    setToDelete(null)
+  }
+
   return (
     <div className="calendar-page">
       <header className="page-head">
@@ -72,6 +92,14 @@ export default function CalendarPage() {
           <button type="button" className="btn btn-ghost" onClick={goToday}>
             <Icon name="target" size={16} />
             اليوم
+          </button>
+          <button
+            type="button"
+            className="btn btn-primary"
+            onClick={() => setModal({ mode: 'add' })}
+          >
+            <Icon name="plus" size={16} />
+            زيد موعد
           </button>
         </div>
       </header>
@@ -163,6 +191,24 @@ export default function CalendarPage() {
                     <span className={`badge badge-${EVENT_TYPES[event.type]?.tone || 'neutral'}`}>
                       {EVENT_TYPES[event.type]?.label || 'موعد'}
                     </span>
+                    <span className="day-event-actions">
+                      <button
+                        type="button"
+                        className="icon-btn"
+                        onClick={() => setModal({ mode: 'edit', event })}
+                        aria-label={`عدّل الموعد: ${event.title}`}
+                      >
+                        <Icon name="edit" size={15} />
+                      </button>
+                      <button
+                        type="button"
+                        className="icon-btn is-danger"
+                        onClick={() => setToDelete(event)}
+                        aria-label={`حيّد الموعد: ${event.title}`}
+                      >
+                        <Icon name="trash" size={15} />
+                      </button>
+                    </span>
                   </li>
                 ))}
               </ul>
@@ -191,10 +237,58 @@ export default function CalendarPage() {
               <span className="empty-emoji">🍃</span>
               <strong>نهار خالي</strong>
               <p>ما فماش مواعيد ولا مهام في هذا النهار. استغلّها للراحة 🙂</p>
+              <button
+                type="button"
+                className="btn btn-ghost"
+                onClick={() => setModal({ mode: 'add' })}
+              >
+                <Icon name="plus" size={16} />
+                زيد موعد لهالنهار
+              </button>
             </div>
           )}
         </section>
       </div>
+
+      {modal && (
+        <Modal
+          title={modal.mode === 'edit' ? 'عدّل الموعد' : 'موعد جديد'}
+          subtitle={
+            modal.mode === 'edit'
+              ? 'بدّل اللي تحب و اضغط حفظ.'
+              : 'المواعيد تتسجّل في الجهاز متاعك، بلا إنترنت و بلا ذكاء اصطناعي.'
+          }
+          onClose={() => setModal(null)}
+        >
+          <EventForm
+            initial={modal.mode === 'edit' ? modal.event : { date: selected }}
+            onSubmit={handleSubmit}
+            onCancel={() => setModal(null)}
+            submitLabel={modal.mode === 'edit' ? 'حفظ التعديل' : 'زيد الموعد'}
+          />
+        </Modal>
+      )}
+
+      {toDelete && (
+        <Modal
+          title="تحيّد الموعد؟"
+          subtitle={toDelete.title}
+          onClose={() => setToDelete(null)}
+          footer={
+            <div className="modal-actions">
+              <button type="button" className="btn btn-ghost" onClick={() => setToDelete(null)}>
+                إلغاء
+              </button>
+              <button type="button" className="btn btn-danger" onClick={confirmDelete}>
+                <Icon name="trash" size={16} />
+                حيّد
+              </button>
+            </div>
+          }
+        >
+          <p className="modal-note">الموعد يتحيّد من التقويم نهائياً. تنجم ترجّعو من بعد بيدك.</p>
+        </Modal>
+      )}
     </div>
   )
 }
