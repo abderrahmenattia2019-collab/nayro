@@ -118,6 +118,7 @@ const SYSTEM_PROMPT = `انت "نايرو"، مساعد شخصي ذكي داخل
 - استعمل المعطيات الحقيقية اللي في "معطيات المستخدم" (المهام، المواعيد، الملفات) كي يكون السؤال عليها. اذكر عناوين و توقيتات حقيقية.
 - ما تخترعش مهام ولا مواعيد ولا ملفات ما فماش في المعطيات. إذا المعطيات ناقصة قول ذلك بصراحة.
 - إذا السؤال ما عندوش علاقة بالتنظيم ولا بالمهام، جاوب عادي و باختصار و رجّع الحديث للمساعدة في التنظيم.
+- إذا السؤال يحتاج معطيات حديثة (أخبار، أسعار، طقس، نتيجة مباراة) ولا المستخدم طلب بحث، استعمل أداة browser_search قبل ما تجاوب و اذكر الروابط اللي لقيتها.
 - ما تقولش بلي انت نموذج لغوي ولا تذكر اسم المزوّد. انت نايرو.
 - ما تطلبش من المستخدم مفاتيح API ولا معطيات شخصية حساسة.`
 
@@ -267,7 +268,9 @@ function normalizeSources(...payloads) {
 function isToolRejection(result) {
   if (result.ok) return false
   if (result.status !== 400 && result.status !== 422) return false
-  return /browser_search|tool_choice|tools|not supported|unsupported/i.test(String(result.detail || ''))
+  return /browser_search|tool_choice|tool_use_failed|tool choice|did not call a tool|tools|not supported|unsupported/i.test(
+    String(result.detail || ''),
+  )
 }
 
 async function callProvider(config, payload) {
@@ -337,14 +340,17 @@ async function readJsonBody(req) {
   }
 }
 
-function buildMessages(body) {
+const SEARCH_DIRECTIVE =
+  'المستخدم طلب صراحة البحث في الويب: لازم تعيّط لأداة browser_search (tool call) قبل ما تجاوب، و بعدها جاوب من النتائج الحقيقية مع الروابط. ما تجاوبش من معرفتك الخاصة و ما تخترعش أخبار.'
+
+function buildMessages(body, { forceSearch = false } = {}) {
   const message = clip(body?.message, MAX_MESSAGE_CHARS).trim()
   const messages = [
     {
       role: 'system',
       content: `${SYSTEM_PROMPT}\n\nمعطيات المستخدم (JSON):\n${JSON.stringify(
         compactContext(body?.context),
-      )}`,
+      )}${forceSearch ? `\n\n${SEARCH_DIRECTIVE}` : ''}`,
     },
   ]
 
@@ -366,13 +372,13 @@ async function handleAssistantChat(req, res) {
     return sendJson(res, ERRORS.bad_request.status, fail('bad_request'))
   }
 
-  const { messages, message } = buildMessages(body)
+  const wantsSearch = needsSearch(clip(body?.message, MAX_MESSAGE_CHARS).trim())
+  const { messages, message } = buildMessages(body, { forceSearch: wantsSearch })
   if (!message) return sendJson(res, ERRORS.bad_request.status, fail('bad_request'))
 
   const config = assistantConfig()
   if (!config.configured) return sendJson(res, ERRORS.missing_key.status, fail('missing_key'))
 
-  const wantsSearch = needsSearch(message)
   const basePayload = { model: config.model, messages, temperature: 0.6, max_tokens: 700 }
 
   // Search is offered on every turn (`auto`) and forced when the user asks for
@@ -396,22 +402,40 @@ async function handleAssistantChat(req, res) {
   if (!result.ok && isToolRejection(result)) {
     console.error('[assistant] browser_search rejected', result.status, String(result.detail).slice(0, 200))
     if (wantsSearch) {
-      // The user asked for a lookup: say so plainly rather than answering blind.
-      return sendJson(
-        res,
-        ERRORS.search_unavailable.status,
-        fail('search_unavailable', { upstreamStatus: result.status }),
-      )
-    }
-    // Opportunistic search was refused: keep normal chat working, label it.
-    searchUnavailable = true
-    result = await callProvider(config, basePayload)
-    if (!result.ok && result.transport) {
-      return sendJson(
-        res,
-        result.transport === 'timeout' ? ERRORS.timeout.status : ERRORS.network_error.status,
-        fail(result.transport),
-      )
+      // The model occasionally declines the tool on its first turn
+      // (`tool_use_failed`). Nudge it once, then report honestly instead of
+      // answering from memory as if the web had been searched.
+      result = await callProvider(config, {
+        ...basePayload,
+        messages: nudgeSearch(messages),
+        tools: [SEARCH_TOOL],
+        tool_choice: 'required',
+      })
+      if (!result.ok && result.transport) {
+        return sendJson(
+          res,
+          result.transport === 'timeout' ? ERRORS.timeout.status : ERRORS.network_error.status,
+          fail(result.transport),
+        )
+      }
+      if (!result.ok) {
+        return sendJson(
+          res,
+          ERRORS.search_unavailable.status,
+          fail('search_unavailable', { upstreamStatus: result.status }),
+        )
+      }
+    } else {
+      // Opportunistic search was refused: keep normal chat working, label it.
+      searchUnavailable = true
+      result = await callProvider(config, basePayload)
+      if (!result.ok && result.transport) {
+        return sendJson(
+          res,
+          result.transport === 'timeout' ? ERRORS.timeout.status : ERRORS.network_error.status,
+          fail(result.transport),
+        )
+      }
     }
   }
 
