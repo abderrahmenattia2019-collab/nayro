@@ -530,6 +530,14 @@ async function handleAssistantChat(req, res) {
       unavailable: searchUnavailable,
       // Search ran but the provider returned no linkable sources.
       sourcesMissing: searchAllowed && searchUsed && sources.length === 0,
+      fallback: false,
+      fallbackReason: null,
+      enginesQueried: [],
+      enginesUsed: [],
+      enginesFailed: [],
+      enginesMissing: [],
+      allEnginesConfirmed: false,
+      resultsCount: sources.length,
     },
   })
 }

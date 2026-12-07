@@ -588,7 +588,7 @@ test('multi-engine mode grounds the answer on retrieved results and confirms whi
   const sent = groq.seen[0].body
   assert.equal(sent.tools, undefined, 'summarising retrieved results needs no provider search tool')
   assert.match(sent.messages[0].content, /\[1\]/, 'results are numbered for citation')
-  assert.match(sent.messages[0].content, /دارجة تونسية/, 'Tunisian Arabic requested')
+  assert.match(sent.messages[0].content, /بالدارجة التونسية/, 'Tunisian Arabic requested')
   assert.match(sent.messages[0].content, /محرّكات رجّعت نتائج: bing, duckduckgo, google/)
   assert.match(sent.messages[0].content, /yahoo \(timeout\)/, 'failed engines are disclosed to the model')
 })
