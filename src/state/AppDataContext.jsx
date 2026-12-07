@@ -1,0 +1,172 @@
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
+import {
+  sampleEvents,
+  sampleFiles,
+  sampleFolders,
+  sampleTasks,
+} from '../data/sampleData.js'
+import { sortByDateAndTime, todayISO } from '../utils/date.js'
+
+const AppDataContext = createContext(null)
+const TASKS_KEY = 'nayro:tasks:v1'
+
+function readTasks() {
+  if (typeof window === 'undefined') return sampleTasks
+  try {
+    const raw = window.localStorage.getItem(TASKS_KEY)
+    if (!raw) return sampleTasks
+    const parsed = JSON.parse(raw)
+    return Array.isArray(parsed) && parsed.length ? parsed : sampleTasks
+  } catch {
+    return sampleTasks
+  }
+}
+
+function persistTasks(tasks) {
+  if (typeof window === 'undefined') return
+  try {
+    window.localStorage.setItem(TASKS_KEY, JSON.stringify(tasks))
+  } catch {
+    /* storage is optional — the app still works without it */
+  }
+}
+
+export function AppDataProvider({ children }) {
+  const [tasks, setTasks] = useState(readTasks)
+  const [events] = useState(sampleEvents)
+  const [files] = useState(sampleFiles)
+  const [folders] = useState(sampleFolders)
+  const [toast, setToast] = useState(null)
+  const tasksRef = useRef(tasks)
+  const toastTimer = useRef(null)
+
+  useEffect(() => {
+    tasksRef.current = tasks
+    persistTasks(tasks)
+  }, [tasks])
+
+  useEffect(() => () => clearTimeout(toastTimer.current), [])
+
+  const notify = useCallback((message, tone = 'default') => {
+    clearTimeout(toastTimer.current)
+    setToast({ id: Date.now(), message, tone })
+    toastTimer.current = setTimeout(() => setToast(null), 2800)
+  }, [])
+
+  const addTask = useCallback(
+    (payload) => {
+      const task = {
+        id: `t-${Date.now()}`,
+        title: '',
+        notes: '',
+        priority: 'medium',
+        due: todayISO(),
+        time: '',
+        category: 'العمل',
+        done: false,
+        ...payload,
+      }
+      setTasks((prev) => [task, ...prev])
+      notify('تزادت المهمة الجديدة ✅', 'success')
+      return task
+    },
+    [notify],
+  )
+
+  const updateTask = useCallback(
+    (id, patch) => {
+      setTasks((prev) => prev.map((task) => (task.id === id ? { ...task, ...patch } : task)))
+      notify('تعدّلت المهمة ✏️')
+    },
+    [notify],
+  )
+
+  const toggleTask = useCallback(
+    (id) => {
+      const current = tasksRef.current.find((task) => task.id === id)
+      setTasks((prev) => prev.map((task) => (task.id === id ? { ...task, done: !task.done } : task)))
+      notify(current && !current.done ? 'برافو! المهمة تكمّلت 🎉' : 'رجّعناها للقائمة الباقية', 'success')
+    },
+    [notify],
+  )
+
+  const deleteTask = useCallback(
+    (id) => {
+      setTasks((prev) => prev.filter((task) => task.id !== id))
+      notify('تحيّدت المهمة 🗑️', 'danger')
+    },
+    [notify],
+  )
+
+  const resetSampleData = useCallback(() => {
+    setTasks(sampleTasks)
+    notify('رجّعنا المعطيات التجريبية 🔄')
+  }, [notify])
+
+  const stats = useMemo(() => {
+    const today = todayISO()
+    const todayTasks = tasks.filter((task) => task.due === today)
+    const completed = tasks.filter((task) => task.done).length
+    return {
+      total: tasks.length,
+      pending: tasks.length - completed,
+      completed,
+      todayTotal: todayTasks.length,
+      todayDone: todayTasks.filter((task) => task.done).length,
+      progress: tasks.length ? Math.round((completed / tasks.length) * 100) : 0,
+    }
+  }, [tasks])
+
+  const todayEvents = useMemo(
+    () => events.filter((event) => event.date === todayISO()).sort(sortByDateAndTime),
+    [events],
+  )
+
+  const upcomingEvents = useMemo(
+    () => events.filter((event) => event.date >= todayISO()).sort(sortByDateAndTime),
+    [events],
+  )
+
+  const value = useMemo(
+    () => ({
+      tasks,
+      events,
+      files,
+      folders,
+      stats,
+      todayEvents,
+      upcomingEvents,
+      toast,
+      notify,
+      addTask,
+      updateTask,
+      toggleTask,
+      deleteTask,
+      resetSampleData,
+    }),
+    [
+      tasks,
+      events,
+      files,
+      folders,
+      stats,
+      todayEvents,
+      upcomingEvents,
+      toast,
+      notify,
+      addTask,
+      updateTask,
+      toggleTask,
+      deleteTask,
+      resetSampleData,
+    ],
+  )
+
+  return <AppDataContext.Provider value={value}>{children}</AppDataContext.Provider>
+}
+
+export function useAppData() {
+  const context = useContext(AppDataContext)
+  if (!context) throw new Error('useAppData must be used inside <AppDataProvider>')
+  return context
+}
