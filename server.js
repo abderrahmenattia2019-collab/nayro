@@ -211,7 +211,12 @@ function normalizeSources(messagePayload) {
   const push = (title, url) => {
     const clean = String(url || '').trim()
     if (!/^https?:\/\//i.test(clean)) return
-    if (collected.some((item) => item.url === clean)) return
+    const existing = collected.find((item) => item.url === clean)
+    if (existing) {
+      // A later, richer title beats the bare hostname derived from a citation.
+      if (title && existing.title === hostOf(clean)) existing.title = clip(title, 90)
+      return
+    }
     collected.push({ title: clip(title, 90) || hostOf(clean) || clean, url: clean })
   }
 

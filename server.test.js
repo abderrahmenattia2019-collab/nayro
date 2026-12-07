@@ -223,3 +223,109 @@ test('the assistant endpoint never returns the provider key to the browser', asy
   assert.equal(response.status, 200)
   assert.ok(!raw.includes('super-secret-key'))
 })
+
+test('an explicit lookup forces browser_search and returns clickable sources', async (t) => {
+  const stub = await startStub(t, () => ({
+    status: 200,
+    payload: {
+      choices: [
+        {
+          message: {
+            content: 'آخر الأخبار: 【1†L2-L4】 تونس رفعـت التوقعات 【2†L1-L3】',
+            citations: ['https://example.com/news-a'],
+            executed_tools: [
+              {
+                type: 'browser_search',
+                search_results: [
+                  { title: 'أخبار تونس', url: 'https://example.com/news-a' },
+                  { title: 'World news', url: 'https://news.example.org/b' },
+                  { title: 'Unsafe', url: 'javascript:alert(1)' },
+                ],
+              },
+            ],
+          },
+        },
+      ],
+    },
+  }))
+  useEnv(t, { GROQ_API_KEY: 'test-key-not-real', AI_BASE_URL: stub.url, AI_MODEL: 'test-model' })
+  const app = await startApp(t)
+
+  const response = await postChat(app, { message: 'ابحث لي على آخر الأخبار في تونس', context })
+  const data = await response.json()
+
+  assert.equal(response.status, 200)
+  assert.equal(data.ok, true)
+  assert.equal(data.search.requested, true)
+  assert.equal(data.search.used, true)
+  assert.equal(data.search.unavailable, false)
+  assert.equal(data.sources.length, 2, 'duplicates merged and non-http links dropped')
+  assert.equal(data.sources[0].url, 'https://example.com/news-a')
+  assert.equal(data.sources[0].title, 'أخبار تونس')
+  assert.equal(data.sources[1].title, 'World news')
+  assert.ok(!data.reply.includes('【'), 'provider citation markers are stripped')
+  assert.match(data.reply, /آخر الأخبار/)
+
+  const sent = stub.seen[0].body
+  assert.deepEqual(sent.tools, [{ type: 'browser_search' }])
+  assert.equal(sent.tool_choice, 'required')
+})
+
+test('ordinary questions offer browser_search in auto mode instead of forcing it', async (t) => {
+  const stub = await startStub(t, () => ({
+    status: 200,
+    payload: { choices: [{ message: { content: 'عندك تقرير المشروع الشهري اليوم.' } }] },
+  }))
+  useEnv(t, { GROQ_API_KEY: 'test-key-not-real', AI_BASE_URL: stub.url })
+  const app = await startApp(t)
+
+  const response = await postChat(app, { message: 'شنوة عندي اليوم؟', context })
+  const data = await response.json()
+
+  assert.equal(response.status, 200)
+  assert.equal(data.search.requested, false)
+  assert.equal(data.search.used, false)
+  assert.deepEqual(data.sources, [])
+  assert.deepEqual(stub.seen[0].body.tools, [{ type: 'browser_search' }])
+  assert.equal(stub.seen[0].body.tool_choice, 'auto')
+})
+
+test('a refused search on an explicit lookup is reported instead of invented', async (t) => {
+  const stub = await startStub(t, () => ({
+    status: 400,
+    payload: { error: { message: "tool 'browser_search' is not supported for this model" } },
+  }))
+  useEnv(t, { GROQ_API_KEY: 'test-key-not-real', AI_BASE_URL: stub.url })
+  const app = await startApp(t)
+
+  const response = await postChat(app, { message: 'قلّي على أسعار الذهب توّا', context })
+  const data = await response.json()
+
+  assert.equal(response.status, 503)
+  assert.equal(data.ok, false)
+  assert.equal(data.error.code, 'search_unavailable')
+  assert.match(data.error.message, /البحث في الويب/)
+  assert.equal(stub.seen.length, 1, 'no silent retry that would answer without sources')
+})
+
+test('a refused search on an ordinary question keeps chat working and says search is off', async (t) => {
+  let call = 0
+  const stub = await startStub(t, () => {
+    call += 1
+    return call === 1
+      ? { status: 400, payload: { error: { message: 'tools are not supported' } } }
+      : { status: 200, payload: { choices: [{ message: { content: 'عندك 12 ملف في مجلد العمل.' } }] } }
+  })
+  useEnv(t, { GROQ_API_KEY: 'test-key-not-real', AI_BASE_URL: stub.url })
+  const app = await startApp(t)
+
+  const response = await postChat(app, { message: 'قداش عندي ملفات؟', context })
+  const data = await response.json()
+
+  assert.equal(response.status, 200)
+  assert.equal(data.ok, true)
+  assert.equal(data.search.unavailable, true)
+  assert.equal(data.search.used, false)
+  assert.equal(stub.seen.length, 2)
+  assert.equal(stub.seen[1].body.tools, undefined, 'retry drops the unsupported tools payload')
+})
