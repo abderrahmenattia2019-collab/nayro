@@ -867,3 +867,82 @@ test('multi-engine mode reports the same limit, localised, with no extra provide
   assert.equal(stub.seen.length, 1)
 })
 
+
+/* ---------------------------------------------------------------------------
+ * Non-AI independence: the website, Tasks/Calendar/Files data and the normal
+ * API surface must keep working whether or not the AI provider is usable.
+ * ------------------------------------------------------------------------- */
+
+test('the website keeps serving when no AI key is configured', async (t) => {
+  useEnv(t, { GROQ_API_KEY: undefined, AI_API_KEY: undefined })
+  const app = await startApp(t)
+
+  const page = await fetch(`${app}/`)
+  assert.equal(page.status, 200)
+  assert.match(page.headers.get('content-type') || '', /text\/html/)
+  assert.match(await page.text(), /id="root"/)
+
+  const status = await fetch(`${app}/api/assistant/status`)
+  assert.equal(status.status, 200)
+  assert.equal((await status.json()).configured, false)
+
+  const chat = await postChat(app, { message: 'شنوة عندي اليوم؟', context })
+  assert.equal(chat.status, 503)
+  assert.equal((await chat.json()).error.code, 'missing_key')
+})
+
+test('a rate-limited provider never breaks the website or the rest of the API', async (t) => {
+  const stub = await startStub(t, () => ({
+    status: 429,
+    headers: { 'retry-after': '30' },
+    payload: {
+      error: { message: 'Rate limit reached for model openai/gpt-oss-120b on requests per minute (RPM)' },
+    },
+  }))
+  useEnv(t, { GROQ_API_KEY: 'test-key-not-real', AI_BASE_URL: stub.url, AI_MODEL: 'test-model' })
+  const app = await startApp(t)
+
+  const chat = await postChat(app, { message: 'شنوة عندي اليوم؟', context })
+  assert.equal(chat.status, 429)
+  const data = await chat.json()
+  assert.equal(data.ok, false)
+  assert.equal(data.error.code, 'quota_exceeded')
+
+  // Everything that is not the assistant must be untouched by the AI limit.
+  const page = await fetch(`${app}/`)
+  assert.equal(page.status, 200)
+  assert.match(await page.text(), /id="root"/)
+
+  const status = await fetch(`${app}/api/assistant/status`)
+  assert.equal(status.status, 200)
+  assert.equal((await status.json()).configured, true)
+})
+
+test('the assistant still answers after a rate limit, once the provider recovers', async (t) => {
+  let limited = true
+  const stub = await startStub(t, () => {
+    if (limited) {
+      limited = false
+      return {
+        status: 429,
+        headers: { 'retry-after': '5' },
+        payload: { error: { message: 'Rate limit reached ... requests per minute (RPM)' } },
+      }
+    }
+    return {
+      status: 200,
+      payload: { choices: [{ message: { content: 'عندك تقرير المشروع الشهري على 17:00.' } }] },
+    }
+  })
+  useEnv(t, { GROQ_API_KEY: 'test-key-not-real', AI_BASE_URL: stub.url, AI_MODEL: 'test-model' })
+  const app = await startApp(t)
+
+  const first = await postChat(app, { message: 'شنوة عندي اليوم؟', context })
+  assert.equal(first.status, 429)
+
+  const second = await postChat(app, { message: 'شنوة عندي اليوم؟', context })
+  assert.equal(second.status, 200)
+  const data = await second.json()
+  assert.equal(data.ok, true)
+  assert.match(data.reply, /تقرير المشروع/)
+})
