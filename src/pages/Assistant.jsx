@@ -56,6 +56,9 @@ export default function Assistant() {
   const [searx, setSearx] = useState({ configured: false, instance: null, engines: [] })
   const listRef = useRef(null)
   const aliveRef = useRef(true)
+  // Synchronous guard: `typing` state updates on the next render, so two quick
+  // submits in the same tick could otherwise both reach the server.
+  const pendingRef = useRef(false)
 
   useEffect(() => {
     aliveRef.current = true
@@ -96,7 +99,9 @@ export default function Assistant() {
 
   const send = async (rawText) => {
     const text = String(rawText ?? input).trim()
-    if (!text || typing) return
+    if (!text || pendingRef.current || typing) return
+
+    pendingRef.current = true
 
     const history = messages
       .filter((message) => !message.tone)
@@ -135,6 +140,7 @@ export default function Assistant() {
           id: nextId(),
           role: 'assistant',
           tone: 'error',
+          code: error?.code || 'unknown',
           retryText: text,
           text: error?.message || 'ما نجمناش نجاوبو توّا. عاود جرّب.',
           time: clockNow(),
@@ -142,6 +148,7 @@ export default function Assistant() {
       ])
       if (error?.code === 'missing_key') setStatus('missing')
     } finally {
+      pendingRef.current = false
       if (aliveRef.current) setTyping(false)
     }
   }
@@ -159,6 +166,7 @@ export default function Assistant() {
   }
 
   const clearChat = () => {
+    pendingRef.current = false
     setTyping(false)
     setMessages([{ ...WELCOME, time: clockNow() }])
   }
@@ -267,6 +275,11 @@ export default function Assistant() {
 
                 {message.search?.requested && !message.search.used && !message.search.unavailable && (
                   <p className="msg-note">ما لقيناش مصادر في الويب لهذا السؤال، و ما نعرضولكش روابط مخترعة.</p>
+                )}
+                {message.tone === 'error' && message.code === 'quota_exceeded' && (
+                  <p className="msg-note">
+                    ما عاودناش الطلب وحدنا باش ما نزيدوش نستهلكو الحدّ المجاني — إنت اللي تقرّر وقتاش تعاود.
+                  </p>
                 )}
                 {message.tone === 'error' && message.retryText && (
                   <button

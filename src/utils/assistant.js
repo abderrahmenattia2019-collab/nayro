@@ -58,16 +58,23 @@ export function buildAssistantContext({ tasks = [], events = [], files = [], fol
 }
 
 class AssistantError extends Error {
-  constructor(message, { code, status } = {}) {
+  constructor(message, { code, status, details } = {}) {
     super(message)
     this.name = 'AssistantError'
     this.code = code || 'unknown'
     this.status = status || 0
+    // Rate-limit metadata from the server: { scope, retryAfterSeconds, retryAt }.
+    this.details = details || null
+    this.retryAfterSeconds = details?.retryAfterSeconds ?? null
   }
 }
 
 const OFFLINE_MESSAGE =
   'ما نجمناش نوصلو للسيرفر تع نايرو. تحقّق من الاتصال بالإنترنت و عاود جرّب.'
+
+/** Shown only if the server reports a limit without its own wording. */
+const RATE_LIMIT_FALLBACK_MESSAGE =
+  'استهلاك الذكاء الاصطناعي المجاني وصل للحدّ المتاح حالياً. جرّب بعد شوية، أو غدوة إذا كان الحدّ اليومي وفى. مهامك ومعلوماتك ما تضيعش.'
 
 /**
  * Ask the model through the server endpoint. The server decides whether to use
@@ -75,7 +82,8 @@ const OFFLINE_MESSAGE =
  * the configured SearXNG instance first and only summarise them.
  * @param {object} [options] `searchMode`: 'auto' | 'multi' | 'off'; `language`: 'ar-TN' | 'en'
  * @returns {Promise<{reply: string, sources: Array<{title: string, url: string, snippet?: string, engines?: string[]}>, search: object}>}
- * @throws {AssistantError} with a Tunisian-Arabic message ready to display
+ * @throws {AssistantError} with a message already localised by the server;
+ *   rate-limit failures also carry `details`/`retryAfterSeconds`.
  */
 export async function generateReply(text, context, history = [], options = {}) {
   const message = String(text || '').trim()
@@ -105,9 +113,13 @@ export async function generateReply(text, context, history = [], options = {}) {
   const data = await response.json().catch(() => null)
 
   if (!response.ok || !data?.ok) {
-    throw new AssistantError(data?.error?.message || OFFLINE_MESSAGE, {
-      code: data?.error?.code,
+    const code = data?.error?.code
+    const message =
+      data?.error?.message || (code === 'quota_exceeded' ? RATE_LIMIT_FALLBACK_MESSAGE : OFFLINE_MESSAGE)
+    throw new AssistantError(message, {
+      code,
       status: response.status,
+      details: data?.error?.details || null,
     })
   }
 
