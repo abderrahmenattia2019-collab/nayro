@@ -458,3 +458,229 @@ test('a refused search on an ordinary question keeps chat working and says searc
   assert.equal(stub.seen.length, 2)
   assert.equal(stub.seen[1].body.tools, undefined, 'retry drops the unsupported tools payload')
 })
+
+/* ------------------------- multi-engine (SearXNG) ------------------------- */
+
+/** A realistic SearXNG JSON payload: duplicates across engines + one dead engine. */
+const searxPayload = {
+  query: 'أخبار تونس اليوم',
+  results: [
+    {
+      title: 'أخبار تونس اليوم',
+      url: 'https://www.tunisnow.tn/',
+      content: 'آخر الأخبار الوطنية و العالمية',
+      engine: 'google',
+      score: 3,
+    },
+    {
+      // Same page as above, surfaced by another engine with tracking params.
+      title: 'أخبار تونس اليوم — تغطية مباشرة',
+      url: 'https://tunisnow.tn/?utm_source=searx&utm_medium=referral',
+      content: 'تغطية مباشرة 24/7 للأخبار الوطنية و العالمية',
+      engine: 'bing',
+      score: 1.5,
+    },
+    {
+      title: 'موزاييك أف أم',
+      url: 'https://www.mosaiquefm.net/ar/',
+      content: 'أخبار محلية و رياضية',
+      engine: 'duckduckgo',
+      score: 2,
+    },
+  ],
+  unresponsive_engines: [['yahoo', 'timeout']],
+}
+
+const postSearch = (base, body) =>
+  fetch(`${base}/api/search`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  })
+
+test('multi-engine search reports itself unconfigured until SEARXNG_URL is set', async (t) => {
+  useEnv(t, { SEARXNG_URL: undefined, SEARXNG_ENGINES: undefined })
+  const app = await startApp(t)
+
+  const status = await (await fetch(`${app}/api/search/status`)).json()
+  assert.equal(status.configured, false)
+  assert.equal(status.instance, null)
+  assert.deepEqual(status.engines, ['google', 'bing', 'duckduckgo', 'yahoo'])
+
+  const response = await postSearch(app, { query: 'أخبار تونس' })
+  const data = await response.json()
+  assert.equal(response.status, 503)
+  assert.equal(data.ok, false)
+  assert.equal(data.error.code, 'searxng_not_configured')
+  assert.match(data.error.message, /SEARXNG_URL/)
+})
+
+test('the configured instance is queried server-side and its credentials never reach the browser', async (t) => {
+  const searx = await startStub(t, () => ({ status: 200, payload: searxPayload }))
+  useEnv(t, {
+    SEARXNG_URL: searx.url.replace('http://', 'http://nayro:instance-pass@'),
+    SEARXNG_TOKEN: 'instance-token',
+    SEARXNG_ENGINES: undefined,
+  })
+  const app = await startApp(t)
+
+  const status = await (await fetch(`${app}/api/search/status`)).json()
+  assert.equal(status.configured, true)
+  assert.equal(status.authConfigured, true)
+  assert.equal(status.instance, '0.0.0.0')
+  assert.doesNotMatch(JSON.stringify(status), /instance-pass|instance-token|nayro:/)
+
+  const response = await postSearch(app, { query: 'أخبار تونس اليوم' })
+  const data = await response.json()
+
+  assert.equal(response.status, 200)
+  assert.equal(data.ok, true)
+  // Duplicates from two engines collapse into one result that credits both.
+  assert.equal(data.results.length, 2)
+  const merged = data.results.find((item) => item.url.includes('tunisnow.tn'))
+  assert.deepEqual(merged.engines, ['bing', 'google'])
+  assert.match(merged.snippet, /تغطية مباشرة 24\/7/, 'keeps the richest snippet')
+  assert.deepEqual(data.enginesUsed, ['bing', 'duckduckgo', 'google'])
+  assert.deepEqual(data.enginesFailed, [{ engine: 'yahoo', reason: 'timeout' }])
+  assert.equal(data.allEnginesConfirmed, false, 'yahoo failed, so not every engine is confirmed')
+
+  // The instance received the token and the basic-auth header from server env only.
+  assert.equal(searx.seen.length, 1)
+  assert.equal(searx.seen[0].headers['x-api-key'], 'instance-token')
+  assert.match(searx.seen[0].headers.authorization, /^Basic /)
+})
+
+test('multi-engine mode grounds the answer on retrieved results and confirms which engines answered', async (t) => {
+  const searx = await startStub(t, () => ({ status: 200, payload: searxPayload }))
+  const groq = await startStub(t, () => ({
+    status: 200,
+    payload: { choices: [{ message: { content: 'أهم الأخبار: تغطية مباشرة [1] و أخبار محلية [2].' } }] },
+  }))
+  useEnv(t, {
+    SEARXNG_URL: searx.url,
+    SEARXNG_ENGINES: undefined,
+    GROQ_API_KEY: 'test-key-not-real',
+    AI_BASE_URL: groq.url,
+    AI_MODEL: 'test-model',
+  })
+  const app = await startApp(t)
+
+  const response = await postChat(app, {
+    message: 'ابحث لي في الويب على أخبار تونس اليوم',
+    context,
+    searchMode: 'multi',
+    language: 'ar-TN',
+  })
+  const data = await response.json()
+
+  assert.equal(response.status, 200)
+  assert.equal(data.ok, true)
+  assert.equal(data.search.mode, 'multi')
+  assert.equal(data.search.provider, 'searxng')
+  assert.equal(data.search.used, true)
+  assert.equal(data.search.fallback, false)
+  assert.deepEqual(data.search.enginesUsed, ['bing', 'duckduckgo', 'google'])
+  assert.deepEqual(data.search.enginesFailed, [{ engine: 'yahoo', reason: 'timeout' }])
+  assert.equal(data.search.allEnginesConfirmed, false)
+  assert.equal(data.sources.length, 2)
+  assert.deepEqual(data.sources.find((item) => item.url.includes('tunisnow.tn')).engines, ['bing', 'google'])
+
+  const sent = groq.seen[0].body
+  assert.equal(sent.tools, undefined, 'summarising retrieved results needs no provider search tool')
+  assert.match(sent.messages[0].content, /\[1\]/, 'results are numbered for citation')
+  assert.match(sent.messages[0].content, /دارجة تونسية/, 'Tunisian Arabic requested')
+  assert.match(sent.messages[0].content, /محرّكات رجّعت نتائج: bing, duckduckgo, google/)
+  assert.match(sent.messages[0].content, /yahoo \(timeout\)/, 'failed engines are disclosed to the model')
+})
+
+test('an instance that refuses the JSON API degrades to the built-in search without claiming engines', async (t) => {
+  const searx = await startStub(t, () => ({ status: 403, payload: { error: 'forbidden' } }))
+  const groq = await startStub(t, () => ({
+    status: 200,
+    payload: {
+      choices: [
+        {
+          message: {
+            content: 'جواب من البحث العادي.',
+            citations: [{ url: 'https://example.com/news', title: 'Example News' }],
+          },
+        },
+      ],
+    },
+  }))
+  useEnv(t, {
+    SEARXNG_URL: searx.url,
+    SEARXNG_ENGINES: undefined,
+    GROQ_API_KEY: 'test-key-not-real',
+    AI_BASE_URL: groq.url,
+  })
+  const app = await startApp(t)
+
+  const response = await postChat(app, {
+    message: 'ابحث لي في الويب على أخبار تونس اليوم',
+    context,
+    searchMode: 'multi',
+  })
+  const data = await response.json()
+
+  assert.equal(response.status, 200)
+  assert.equal(data.search.fallback, true)
+  assert.equal(data.search.fallbackReason, 'searxng_json_disabled')
+  assert.equal(data.search.provider, 'groq_browser_search')
+  assert.deepEqual(data.search.enginesUsed, [], 'no engine is credited when the instance never answered')
+  assert.equal(data.search.allEnginesConfirmed, false)
+  assert.equal(data.sources.length, 1)
+})
+
+test('an unreachable instance degrades gracefully and keeps the assistant answering', async (t) => {
+  const groq = await startStub(t, () => ({
+    status: 200,
+    payload: { choices: [{ message: { content: 'جواب من البحث العادي.' } }] },
+  }))
+  useEnv(t, {
+    SEARXNG_URL: 'http://0.0.0.0:1',
+    SEARXNG_ENGINES: undefined,
+    GROQ_API_KEY: 'test-key-not-real',
+    AI_BASE_URL: groq.url,
+  })
+  const app = await startApp(t)
+
+  const response = await postChat(app, {
+    message: 'شوفلي أسعار الذهب في تونس',
+    context,
+    searchMode: 'multi',
+  })
+  const data = await response.json()
+
+  assert.equal(response.status, 200)
+  assert.equal(data.ok, true)
+  assert.equal(data.search.fallback, true)
+  assert.equal(data.search.fallbackReason, 'searxng_unavailable')
+})
+
+test('the default chat path still uses the provider search tool when no mode is chosen', async (t) => {
+  const groq = await startStub(t, () => ({
+    status: 200,
+    payload: {
+      choices: [
+        {
+          message: {
+            content: 'أخبار اليوم.',
+            citations: [{ url: 'https://example.com/a', title: 'A' }],
+          },
+        },
+      ],
+    },
+  }))
+  useEnv(t, { SEARXNG_URL: undefined, GROQ_API_KEY: 'test-key-not-real', AI_BASE_URL: groq.url })
+  const app = await startApp(t)
+
+  const response = await postChat(app, { message: 'ابحث لي على أخبار تونس', context })
+  const data = await response.json()
+
+  assert.equal(response.status, 200)
+  assert.equal(data.search.mode, 'auto')
+  assert.equal(data.search.provider, 'groq_browser_search')
+  assert.equal(data.search.fallback, false)
+  assert.deepEqual(groq.seen[0].body.tools, [{ type: 'browser_search' }])
+})
