@@ -76,10 +76,12 @@ const ERRORS = {
     message:
       'مفتاح Groq مرفوض من الخدمة. تحقّق من المفتاح في Settings → Environment variables و عاود جرّب.',
   },
+  // The user-facing wording is localised in RATE_LIMIT_MESSAGES; this stays as
+  // the plain fallback for the rare path that reports the code without detail.
   quota_exceeded: {
     status: 429,
     message:
-      'الحد المجاني تع Groq تكمّل توّا (طلبات برشا في وقت قصير).\nاستنّى دقيقة و عاود جرّب، ولا عاود غدوة — الحدّ يرجع وحدو بلا خلاص.',
+      'استهلاك الذكاء الاصطناعي المجاني وصل للحدّ المتاح حالياً. جرّب بعد شوية، أو غدوة إذا كان الحدّ اليومي وفى. مهامك ومعلوماتك ما تضيعش.',
   },
   network_error: {
     status: 503,
@@ -318,7 +320,11 @@ async function callProvider(config, payload) {
 
     if (!upstream.ok) {
       const detail = (await upstream.text().catch(() => '')).slice(0, 400)
-      const retryAfter = Number(upstream.headers.get('retry-after'))
+      // Only a header the provider actually sent becomes a retry time. A missing
+      // header stays null so the UI never shows an invented reset.
+      const retryAfter =
+        parseRetryAfter(upstream.headers.get('retry-after')) ??
+        parseResetHeader(upstream.headers.get('x-ratelimit-reset-requests'))
       return { ok: false, status: upstream.status, detail, retryAfter: Number.isFinite(retryAfter) ? retryAfter : null }
     }
 
@@ -347,6 +353,124 @@ function sendJson(res, status, payload) {
     'Cache-Control': 'no-store',
   })
   res.end(body)
+}
+
+/* ------------------------------------------------------------------ *
+ * Free-tier rate limits (HTTP 429)
+ * ------------------------------------------------------------------ */
+
+/** Localised wording per exhausted window. `unknown` is the honest default. */
+const RATE_LIMIT_MESSAGES = {
+  'ar-TN': {
+    minute:
+      'استهلاك الذكاء الاصطناعي المجاني وصل للحدّ المتاح في هذي الدقيقة. جرّب بعد شوية. مهامك ومعلوماتك ما تضيعش.',
+    day: 'استهلاك الذكاء الاصطناعي المجاني وصل للحدّ اليومي. جرّب غدوة. مهامك ومعلوماتك ما تضيعش.',
+    unknown:
+      'استهلاك الذكاء الاصطناعي المجاني وصل للحدّ المتاح حالياً. جرّب بعد شوية، أو غدوة إذا كان الحدّ اليومي وفى. مهامك ومعلوماتك ما تضيعش.',
+  },
+  en: {
+    minute:
+      'The free AI allowance for this minute is used up. Try again in a moment. Your tasks and data are safe.',
+    day: 'The free AI allowance for today is used up. Try again tomorrow. Your tasks and data are safe.',
+    unknown:
+      'The free AI allowance has been reached for now. Try again shortly, or tomorrow if the daily limit is used up. Your tasks and data are safe.',
+  },
+}
+
+const RETRY_AFTER_MAX_SECONDS = 24 * 60 * 60
+
+/** `retry-after` is delta-seconds or an HTTP date; anything unusable is null. */
+function parseRetryAfter(raw) {
+  const value = String(raw ?? '').trim()
+  if (!value) return null
+  if (/^\d+$/.test(value)) {
+    const seconds = Number(value)
+    return seconds > 0 && seconds <= RETRY_AFTER_MAX_SECONDS ? seconds : null
+  }
+  const when = Date.parse(value)
+  if (Number.isNaN(when)) return null
+  const seconds = Math.round((when - Date.now()) / 1000)
+  return seconds > 0 && seconds <= RETRY_AFTER_MAX_SECONDS ? seconds : null
+}
+
+/** Groq also sends `x-ratelimit-reset-requests: 7.66s` / `1m2.4s` / `2h`. */
+function parseResetHeader(raw) {
+  const value = String(raw ?? '').trim().toLowerCase()
+  if (!value) return null
+  const match = value.match(/^(?:(\d+(?:\.\d+)?)h)?(?:(\d+(?:\.\d+)?)m)?(?:(\d+(?:\.\d+)?)s)?$/)
+  if (!match || (!match[1] && !match[2] && !match[3])) return null
+  const seconds = Math.ceil(
+    Number(match[1] || 0) * 3600 + Number(match[2] || 0) * 60 + Number(match[3] || 0),
+  )
+  return seconds > 0 && seconds <= RETRY_AFTER_MAX_SECONDS ? seconds : null
+}
+
+/**
+ * Which free-tier window was exhausted. Only the provider's own wording — or a
+ * very short retry-after, which can only mean a per-minute window — decides.
+ * When the response says nothing useful the scope stays `unknown` rather than
+ * guessing a reset time.
+ */
+function rateLimitScope(detail, retryAfterSeconds) {
+  const text = String(detail || '')
+  if (/per\s*day|per-day|\bTPD\b|\bRPD\b|\bDPD\b|daily|tomorrow|يومي|غدوة/i.test(text)) return 'day'
+  if (/per\s*minute|per-minute|\bTPM\b|\bRPM\b|per\s*hour|per\s*second|في الدقيقة/i.test(text)) {
+    return 'minute'
+  }
+  if (Number.isFinite(retryAfterSeconds) && retryAfterSeconds > 0 && retryAfterSeconds <= 120) {
+    return 'minute'
+  }
+  return 'unknown'
+}
+
+const normalizeLanguage = (raw) =>
+  String(raw || '').trim().toLowerCase().startsWith('en') ? 'en' : 'ar-TN'
+
+/** "Try again in 30 seconds" — only when the provider supplied a real value. */
+function retrySentence(seconds, language) {
+  if (!Number.isFinite(seconds) || seconds <= 0) return ''
+  const rounded = Math.round(seconds)
+  if (language === 'en') {
+    if (rounded < 60) return `You can try again in ${rounded} seconds.`
+    const minutes = Math.ceil(rounded / 60)
+    return `You can try again in about ${minutes} ${minutes === 1 ? 'minute' : 'minutes'}.`
+  }
+  if (rounded < 60) return `تنجم تعاود بعد ${rounded} ثانية.`
+  const minutes = Math.ceil(rounded / 60)
+  return `تنجم تعاود بعد حوالي ${minutes === 1 ? 'دقيقة' : `${minutes} دقايق`}.`
+}
+
+/**
+ * The single place that turns an upstream 429 into a user-facing answer, so
+ * every chat path replies the same way. A 429 is reported once: nothing here
+ * retries automatically, and the user stays in control of the next attempt.
+ */
+function sendRateLimit(res, failure, language = 'ar-TN') {
+  const lang = normalizeLanguage(language)
+  const retryAfterSeconds =
+    Number.isFinite(failure?.retryAfter) && failure.retryAfter > 0 ? Math.round(failure.retryAfter) : null
+  const scope = rateLimitScope(failure?.detail, retryAfterSeconds)
+  const base = RATE_LIMIT_MESSAGES[lang][scope]
+  const extra = retrySentence(retryAfterSeconds, lang)
+
+  if (retryAfterSeconds) res.setHeader('Retry-After', String(retryAfterSeconds))
+  return sendJson(res, ERRORS.quota_exceeded.status, {
+    ok: false,
+    error: {
+      code: 'quota_exceeded',
+      message: extra ? `${base} ${extra}` : base,
+      retryAfter: retryAfterSeconds,
+      details: {
+        scope,
+        retryAfterSeconds,
+        // Derived from the provider's own retry-after header, never invented.
+        retryAt: retryAfterSeconds
+          ? new Date(Date.now() + retryAfterSeconds * 1000).toISOString()
+          : null,
+        provider: 'groq',
+      },
+    },
+  })
 }
 
 async function readJsonBody(req) {
@@ -472,6 +596,8 @@ async function handleAssistantChat(req, res) {
         )
       }
       if (!result.ok) {
+        // A 429 here is a free-tier limit, not a missing search permission.
+        if (result.status === 429) return sendRateLimit(res, result, body?.language)
         return sendJson(
           res,
           ERRORS.search_unavailable.status,
@@ -499,7 +625,8 @@ async function handleAssistantChat(req, res) {
       return sendJson(res, ERRORS.auth_error.status, fail('auth_error', { detail }))
     }
     if (status === 429) {
-      return sendJson(res, ERRORS.quota_exceeded.status, fail('quota_exceeded', { retryAfter, detail }))
+      // Reported once, in the user's language; never retried automatically.
+      return sendRateLimit(res, result, body?.language)
     }
     return sendJson(
       res,
@@ -582,7 +709,7 @@ function searxFailureCode(code) {
 }
 
 /** Maps a failed provider call onto the Arabic user-facing error catalogue. */
-function respondProviderFailure(res, failure) {
+function respondProviderFailure(res, failure, language = 'ar-TN') {
   if (failure.transport) {
     console.error('[assistant] provider request failed:', failure.transport, failure.reason)
     return sendJson(
@@ -598,9 +725,7 @@ function respondProviderFailure(res, failure) {
   if (status === 401 || status === 403) {
     return sendJson(res, ERRORS.auth_error.status, fail('auth_error', { detail }))
   }
-  if (status === 429) {
-    return sendJson(res, ERRORS.quota_exceeded.status, fail('quota_exceeded', { retryAfter, detail }))
-  }
+  if (status === 429) return sendRateLimit(res, failure, language)
   return sendJson(
     res,
     ERRORS.upstream_error.status,
@@ -719,7 +844,7 @@ async function handleMultiSearchChat(res, { body, message, config }) {
 
   if (!search) {
     const fallback = await groqBrowserSearchAnswer(config, body)
-    if (!fallback.ok) return respondProviderFailure(res, fallback.failure)
+    if (!fallback.ok) return respondProviderFailure(res, fallback.failure, language)
     return sendJson(res, 200, {
       ok: true,
       reply: fallback.reply,
@@ -757,7 +882,7 @@ async function handleMultiSearchChat(res, { body, message, config }) {
     temperature: 0.4,
     max_tokens: 800,
   })
-  if (!result.ok) return respondProviderFailure(res, result)
+  if (!result.ok) return respondProviderFailure(res, result, language)
 
   const reply = stripCitationMarkers(result.data?.choices?.[0]?.message?.content)
   if (!reply) return sendJson(res, ERRORS.empty_reply.status, fail('empty_reply'))
