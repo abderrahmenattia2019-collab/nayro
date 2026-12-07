@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import Icon from '../components/Icon.jsx'
 import { CURRENT_USER } from '../data/sampleData.js'
 import { useAppData } from '../state/AppDataContext.jsx'
-import { buildAssistantContext, generateReply, QUICK_PROMPTS } from '../utils/assistant.js'
+import { buildAssistantContext, fetchSearchStatus, generateReply, QUICK_PROMPTS } from '../utils/assistant.js'
 import { initials } from '../utils/format.js'
 import './Assistant.css'
 
@@ -12,8 +12,24 @@ const nextId = () => {
   return `m-${Date.now()}-${messageId}`
 }
 
-const clockNow = () =>
-  new Date().toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' })
+const SEARCH_MODE_LABELS = {
+  auto: 'بحث عادي',
+  multi: 'بحث متعدد المحرّكات',
+}
+
+/** Why multi-engine search fell back to the built-in search. */
+const FALLBACK_REASONS = {
+  searxng_not_configured: 'ما فماش عنوان SearXNG في السيرفر',
+  searxng_invalid_config: 'عنوان SearXNG موش صحيح',
+  searxng_json_disabled: 'صيغة JSON مسكّرة في نسخة SearXNG',
+  searxng_auth_error: 'التصريح ل SearXNG مرفوض',
+  searxng_rate_limited: 'SearXNG رفضت الطلبات برشا',
+  searxng_unavailable: 'SearXNG ما جاوبتش',
+}
+
+const fallbackReasonLabel = (code) => FALLBACK_REASONS[code] || 'خدمة البحث متعدد المحرّكات موش جاهزة'
+
+const clockNow = () =>  new Date().toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' })
 
 const WELCOME = {
   id: 'm-welcome',
@@ -35,6 +51,9 @@ export default function Assistant() {
   const [input, setInput] = useState('')
   const [typing, setTyping] = useState(false)
   const [status, setStatus] = useState('unknown')
+  const [searchMode, setSearchMode] = useState('auto')
+  const [language, setLanguage] = useState('ar-TN')
+  const [searx, setSearx] = useState({ configured: false, instance: null, engines: [] })
   const listRef = useRef(null)
   const aliveRef = useRef(true)
 
@@ -49,6 +68,16 @@ export default function Assistant() {
     const node = listRef.current
     if (node) node.scrollTop = node.scrollHeight
   }, [messages, typing])
+
+  useEffect(() => {
+    let cancelled = false
+    fetchSearchStatus().then((info) => {
+      if (!cancelled) setSearx(info)
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [])
 
   useEffect(() => {
     let cancelled = false
@@ -83,6 +112,7 @@ export default function Assistant() {
         text,
         buildAssistantContext({ tasks, events, files, folders }),
         history,
+        { searchMode, language },
       )
       if (!aliveRef.current) return
       setMessages((prev) => [
@@ -195,6 +225,15 @@ export default function Assistant() {
                             <span className="msg-source-index">{index + 1}</span>
                             <span className="msg-source-label">{source.title}</span>
                           </a>
+                          {source.engines?.length > 0 && (
+                            <span className="msg-source-engines">
+                              {source.engines.map((engine) => (
+                                <span key={engine} className="engine-chip">
+                                  {engine}
+                                </span>
+                              ))}
+                            </span>
+                          )}
                         </li>
                       ))}
                     </ul>
@@ -203,8 +242,23 @@ export default function Assistant() {
 
                 {message.search?.used && (
                   <span className="msg-search-badge">
-                    بحث في الويب · {message.sources?.length || 0} مصدر
+                    {message.search.provider === 'searxng'
+                      ? `بحث متعدد المحرّكات · ${message.search.enginesUsed.length} محرّك · ${message.sources?.length || 0} مصدر`
+                      : `بحث في الويب · ${message.sources?.length || 0} مصدر`}
                   </span>
+                )}
+
+                {message.search?.provider === 'searxng' && message.search.enginesFailed?.length > 0 && (
+                  <p className="msg-note">
+                    محرّكات ما خدمتش توّا: {message.search.enginesFailed.map((entry) => entry.engine).join('، ')} — النتائج من المحرّكات اللي خدمت فقط.
+                  </p>
+                )}
+
+                {message.search?.fallback && (
+                  <p className="msg-note">
+                    البحث متعدد المحرّكات ما تفعّلش ({fallbackReasonLabel(message.search.fallbackReason)})،
+                    فاستعملنا البحث العادي تع نايرو — الروابط هذي ماشي من محرّكات SearXNG.
+                  </p>
                 )}
 
                 {message.search?.unavailable && (
@@ -257,6 +311,51 @@ export default function Assistant() {
             </button>
           ))}
         </div>
+
+        <div className="chat-options">
+          <div className="chat-modes" role="group" aria-label="طريقة البحث">
+            {['auto', 'multi'].map((mode) => (
+              <button
+                key={mode}
+                type="button"
+                className={`chat-mode-btn${searchMode === mode ? ' is-active' : ''}`}
+                aria-pressed={searchMode === mode}
+                onClick={() => setSearchMode(mode)}
+                disabled={typing}
+                title={
+                  mode === 'multi' && !searx.configured
+                    ? 'لازم عنوان SearXNG في إعدادات السيرفر'
+                    : mode === 'multi'
+                      ? `محرّكات: ${searx.engines.join(', ')}`
+                      : 'البحث الافتراضي تع نايرو'
+                }
+              >
+                <Icon name={mode === 'multi' ? 'layers' : 'search'} size={13} />
+                {SEARCH_MODE_LABELS[mode]}
+              </button>
+            ))}
+          </div>
+
+          <label className="chat-lang">
+            <span>لغة الجواب</span>
+            <select
+              value={language}
+              onChange={(event) => setLanguage(event.target.value)}
+              disabled={typing}
+            >
+              <option value="ar-TN">دارجة تونسية</option>
+              <option value="en">English</option>
+            </select>
+          </label>
+        </div>
+
+        {searchMode === 'multi' && (
+          <p className="chat-hint">
+            {searx.configured
+              ? `محرّكات متاحة: ${searx.engines.join(' · ')}${searx.instance ? ` — عبر ${searx.instance}` : ''}`
+              : 'البحث متعدد المحرّكات ما تفعّلش في السيرفر: لازم SEARXNG_URL في Settings → Environment variables. توّا نستعملو البحث العادي تع نايرو.'}
+          </p>
+        )}
 
         <form className="chat-form" onSubmit={handleSubmit}>
           <input
