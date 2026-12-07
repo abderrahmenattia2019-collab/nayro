@@ -222,9 +222,22 @@ function normalizeSources(...payloads) {
     collected.push({ title: clip(title, 90) || hostOf(clean) || clean, url: clean })
   }
 
-  const CONTAINERS = ['results', 'search_results', 'citations', 'annotations', 'sources', 'hits']
+  const CONTAINERS = [
+    'executed_tools',
+    'results',
+    'search_results',
+    'citations',
+    'annotations',
+    'sources',
+    'hits',
+  ]
   const walk = (node, depth = 0) => {
     if (!node || depth > 6 || collected.length >= MAX_SOURCES * 4) return
+    if (typeof node === 'string') {
+      // Bare URL citations (message.citations: ['https://…']).
+      if (/^https?:\/\//i.test(node.trim())) push('', node)
+      return
+    }
     if (Array.isArray(node)) {
       for (const item of node) walk(item, depth + 1)
       return
