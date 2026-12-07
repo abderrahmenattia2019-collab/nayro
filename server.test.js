@@ -158,7 +158,7 @@ test('an exhausted free quota surfaces as a quota error with retry guidance', as
   assert.equal(data.ok, false)
   assert.equal(data.error.code, 'quota_exceeded')
   assert.equal(data.error.retryAfter, 12)
-  assert.match(data.error.message, /الحد المجاني/)
+  assert.match(data.error.message, /ما تضيعش/)
 })
 
 test('a rejected key is reported as an auth error, not as a model reply', async (t) => {
@@ -684,3 +684,186 @@ test('the default chat path still uses the provider search tool when no mode is 
   assert.equal(data.search.fallback, false)
   assert.deepEqual(groq.seen[0].body.tools, [{ type: 'browser_search' }])
 })
+
+/* ------------------------------------------------------------------ *
+ * Free-tier rate limits
+ * ------------------------------------------------------------------ */
+
+test('a per-minute 429 is named as a minute limit and shows the real retry time', async (t) => {
+  const stub = await startStub(t, () => ({
+    status: 429,
+    headers: { 'retry-after': '30' },
+    payload: { error: { message: 'Rate limit reached for requests per minute (RPM)' } },
+  }))
+  useEnv(t, { GROQ_API_KEY: 'test-key-not-real', AI_BASE_URL: stub.url })
+  const app = await startApp(t)
+
+  const response = await postChat(app, {
+    message: 'قداش فمّا مهام باقية؟',
+    context,
+    language: 'ar-TN',
+  })
+  const data = await response.json()
+
+  assert.equal(response.status, 429)
+  assert.equal(data.error.code, 'quota_exceeded')
+  assert.equal(data.error.details.scope, 'minute')
+  assert.equal(data.error.details.retryAfterSeconds, 30)
+  assert.equal(response.headers.get('retry-after'), '30')
+  assert.match(data.error.message, /في هذي الدقيقة/)
+  assert.match(data.error.message, /بعد 30 ثانية/)
+  assert.match(data.error.message, /مهامك ومعلوماتك ما تضيعش/)
+})
+
+test('a daily 429 is named as a daily limit and invents no reset time', async (t) => {
+  const stub = await startStub(t, () => ({
+    status: 429,
+    payload: { error: { message: 'Rate limit reached for tokens per day (TPD): limit 200000' } },
+  }))
+  useEnv(t, { GROQ_API_KEY: 'test-key-not-real', AI_BASE_URL: stub.url })
+  const app = await startApp(t)
+
+  const response = await postChat(app, { message: 'كيفاش ننظّم نهاري؟', context, language: 'ar-TN' })
+  const data = await response.json()
+
+  assert.equal(response.status, 429)
+  assert.equal(data.error.details.scope, 'day')
+  assert.equal(data.error.details.retryAfterSeconds, null, 'no header means no retry time')
+  assert.equal(data.error.details.retryAt, null)
+  assert.equal(response.headers.get('retry-after'), null)
+  assert.match(data.error.message, /اليومي/)
+  assert.doesNotMatch(data.error.message, /تعاود بعد/, 'must not promise a reset it does not know')
+})
+
+test('an unqualified 429 falls back to the general Tunisian message', async (t) => {
+  const stub = await startStub(t, () => ({
+    status: 429,
+    payload: { error: { message: 'Rate limit reached for requests' } },
+  }))
+  useEnv(t, { GROQ_API_KEY: 'test-key-not-real', AI_BASE_URL: stub.url })
+  const app = await startApp(t)
+
+  const response = await postChat(app, { message: 'قداش عندي ملفات؟', context })
+  const data = await response.json()
+
+  assert.equal(response.status, 429)
+  assert.equal(data.error.details.scope, 'unknown')
+  assert.equal(
+    data.error.message,
+    'استهلاك الذكاء الاصطناعي المجاني وصل للحدّ المتاح حالياً. جرّب بعد شوية، أو غدوة إذا كان الحدّ اليومي وفى. مهامك ومعلوماتك ما تضيعش.',
+  )
+})
+
+test('the rate-limit message follows the selected language', async (t) => {
+  const stub = await startStub(t, () => ({
+    status: 429,
+    headers: { 'retry-after': '45' },
+    payload: { error: { message: 'Rate limit reached for requests per minute' } },
+  }))
+  useEnv(t, { GROQ_API_KEY: 'test-key-not-real', AI_BASE_URL: stub.url })
+  const app = await startApp(t)
+
+  const response = await postChat(app, { message: 'What is left today?', context, language: 'en' })
+  const data = await response.json()
+
+  assert.equal(response.status, 429)
+  assert.match(data.error.message, /free AI allowance/i)
+  assert.match(data.error.message, /Your tasks and data are safe/)
+  assert.match(data.error.message, /45 seconds/)
+})
+
+test('the reset header supplies the retry time when retry-after is absent', async (t) => {
+  const stub = await startStub(t, () => ({
+    status: 429,
+    headers: { 'x-ratelimit-reset-requests': '1m2s' },
+    payload: { error: { message: 'Rate limit reached for requests' } },
+  }))
+  useEnv(t, { GROQ_API_KEY: 'test-key-not-real', AI_BASE_URL: stub.url })
+  const app = await startApp(t)
+
+  const response = await postChat(app, { message: 'قداش فمّا مهام باقية؟', context })
+  const data = await response.json()
+
+  assert.equal(data.error.details.retryAfterSeconds, 62)
+  assert.equal(response.headers.get('retry-after'), '62')
+  assert.match(data.error.message, /بعد حوالي 2 دقايق/)
+})
+
+test('a 429 is reported once and never retried automatically', async (t) => {
+  const stub = await startStub(t, () => ({
+    status: 429,
+    headers: { 'retry-after': '5' },
+    payload: { error: { message: 'Rate limit reached for requests' } },
+  }))
+  useEnv(t, { GROQ_API_KEY: 'test-key-not-real', AI_BASE_URL: stub.url })
+  const app = await startApp(t)
+
+  // An explicit lookup normally triggers a tool nudge; a 429 must not be retried.
+  const response = await postChat(app, { message: 'ابحث لي على أخبار تونس اليوم', context })
+  const data = await response.json()
+
+  assert.equal(response.status, 429)
+  assert.equal(data.error.code, 'quota_exceeded')
+  assert.equal(stub.seen.length, 1, 'exactly one provider call, no automatic retry')
+})
+
+test('a 429 during the search nudge is reported as a limit, not a missing permission', async (t) => {
+  let call = 0
+  const stub = await startStub(t, () => {
+    call += 1
+    if (call === 1) {
+      return {
+        status: 400,
+        payload: {
+          error: {
+            message: 'Tool choice is required, but model did not call a tool',
+            code: 'tool_use_failed',
+          },
+        },
+      }
+    }
+    return {
+      status: 429,
+      headers: { 'retry-after': '9' },
+      payload: { error: { message: 'Rate limit reached for requests' } },
+    }
+  })
+  useEnv(t, { GROQ_API_KEY: 'test-key-not-real', AI_BASE_URL: stub.url })
+  const app = await startApp(t)
+
+  const response = await postChat(app, { message: 'شوفلي آخر أخبار تونس', context })
+  const data = await response.json()
+
+  assert.equal(response.status, 429)
+  assert.equal(data.error.code, 'quota_exceeded')
+  assert.equal(data.error.details.retryAfterSeconds, 9)
+  assert.equal(stub.seen.length, 2, 'one nudge retry, then the limit is reported')
+})
+
+test('multi-engine mode reports the same limit, localised, with no extra provider calls', async (t) => {
+  const stub = await startStub(t, () => ({
+    status: 429,
+    headers: { 'retry-after': '15' },
+    payload: { error: { message: 'Rate limit reached for requests per minute' } },
+  }))
+  useEnv(t, {
+    SEARXNG_URL: undefined,
+    GROQ_API_KEY: 'test-key-not-real',
+    AI_BASE_URL: stub.url,
+  })
+  const app = await startApp(t)
+
+  const response = await postChat(app, {
+    message: 'Search the web for today\'s news',
+    context,
+    searchMode: 'multi',
+    language: 'en',
+  })
+  const data = await response.json()
+
+  assert.equal(response.status, 429)
+  assert.equal(data.error.code, 'quota_exceeded')
+  assert.match(data.error.message, /free AI allowance/i)
+  assert.equal(stub.seen.length, 1)
+})
+
