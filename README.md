@@ -1,0 +1,2 @@
+# nayro
+a personal ai
