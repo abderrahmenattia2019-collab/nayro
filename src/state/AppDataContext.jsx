@@ -9,6 +9,7 @@ import { sortByDateAndTime, todayISO } from '../utils/date.js'
 
 const AppDataContext = createContext(null)
 const TASKS_KEY = 'nayro:tasks:v1'
+const EVENTS_KEY = 'nayro:events:v1'
 
 function readTasks() {
   if (typeof window === 'undefined') return sampleTasks
@@ -31,9 +32,30 @@ function persistTasks(tasks) {
   }
 }
 
+function readEvents() {
+  if (typeof window === 'undefined') return sampleEvents
+  try {
+    const raw = window.localStorage.getItem(EVENTS_KEY)
+    if (!raw) return sampleEvents
+    const parsed = JSON.parse(raw)
+    return Array.isArray(parsed) ? parsed : sampleEvents
+  } catch {
+    return sampleEvents
+  }
+}
+
+function persistEvents(events) {
+  if (typeof window === 'undefined') return
+  try {
+    window.localStorage.setItem(EVENTS_KEY, JSON.stringify(events))
+  } catch {
+    /* storage is optional — the calendar still works without it */
+  }
+}
+
 export function AppDataProvider({ children }) {
   const [tasks, setTasks] = useState(readTasks)
-  const [events] = useState(sampleEvents)
+  const [events, setEvents] = useState(readEvents)
   const [files] = useState(sampleFiles)
   const [folders] = useState(sampleFolders)
   const [toast, setToast] = useState(null)
@@ -44,6 +66,10 @@ export function AppDataProvider({ children }) {
     tasksRef.current = tasks
     persistTasks(tasks)
   }, [tasks])
+
+  useEffect(() => {
+    persistEvents(events)
+  }, [events])
 
   useEffect(() => () => clearTimeout(toastTimer.current), [])
 
@@ -98,6 +124,42 @@ export function AppDataProvider({ children }) {
     [notify],
   )
 
+  const addEvent = useCallback(
+    (payload) => {
+      const event = {
+        id: `e-${Date.now()}`,
+        title: '',
+        date: todayISO(),
+        time: '09:00',
+        place: '',
+        type: 'work',
+        ...payload,
+      }
+      setEvents((prev) => [...prev, event].sort(sortByDateAndTime))
+      notify('تزاد الموعد الجديد 📅', 'success')
+      return event
+    },
+    [notify],
+  )
+
+  const updateEvent = useCallback(
+    (id, patch) => {
+      setEvents((prev) =>
+        prev.map((event) => (event.id === id ? { ...event, ...patch } : event)).sort(sortByDateAndTime),
+      )
+      notify('تعدّل الموعد ✏️')
+    },
+    [notify],
+  )
+
+  const deleteEvent = useCallback(
+    (id) => {
+      setEvents((prev) => prev.filter((event) => event.id !== id))
+      notify('تحيّد الموعد 🗑️', 'danger')
+    },
+    [notify],
+  )
+
   const resetSampleData = useCallback(() => {
     setTasks(sampleTasks)
     notify('رجّعنا المعطيات التجريبية 🔄')
@@ -142,6 +204,9 @@ export function AppDataProvider({ children }) {
       updateTask,
       toggleTask,
       deleteTask,
+      addEvent,
+      updateEvent,
+      deleteEvent,
       resetSampleData,
     }),
     [
@@ -158,6 +223,9 @@ export function AppDataProvider({ children }) {
       updateTask,
       toggleTask,
       deleteTask,
+      addEvent,
+      updateEvent,
+      deleteEvent,
       resetSampleData,
     ],
   )
