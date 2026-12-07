@@ -169,6 +169,14 @@ export async function generateReply(text, context, history = [], options = {}) {
   return {
     reply: data.reply,
     sources: Array.isArray(data.sources) ? data.sources : [],
+    // 'rules' means the server answered deterministically from the caller's own
+    // records without calling the model; 'model' means it fell back to Groq.
+    mode: data.mode || 'model',
+    intent: data.intent || null,
+    clarification: Boolean(data.clarification),
+    // A proposed write (create/complete/reschedule/delete a task). The caller
+    // applies it and only reports success after the store confirms it.
+    action: data.action || null,
     // The server owns the conversation record; the header also arrives on error
     // responses, so a failed turn keeps its conversation id.
     conversationId: response.headers.get('X-Conversation-Id') || data.conversation?.id || null,
