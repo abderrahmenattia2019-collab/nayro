@@ -271,6 +271,53 @@ test('an explicit lookup forces browser_search and returns clickable sources', a
   assert.equal(sent.tool_choice, 'required')
 })
 
+test('sources are extracted from Groq\'s real nested search_results and annotation shapes', async (t) => {
+  const stub = await startStub(t, () => ({
+    status: 200,
+    payload: {
+      choices: [
+        {
+          message: {
+            role: 'assistant',
+            content: 'الطقس اليوم في تونس 22 درجة.',
+            annotations: [
+              {
+                type: 'url_citation',
+                url_citation: { url: 'https://weather.example.tn/tunis', title: 'طقس تونس' },
+              },
+            ],
+            executed_tools: [
+              {
+                index: 0,
+                type: 'search',
+                search_results: {
+                  results: [
+                    { title: 'Météo Tunis', url: 'https://meteo.example.fr/tunis' },
+                    { title: 'Duplicate', url: 'https://weather.example.tn/tunis' },
+                  ],
+                },
+              },
+            ],
+          },
+        },
+      ],
+    },
+  }))
+  useEnv(t, { GROQ_API_KEY: 'test-key-not-real', AI_BASE_URL: stub.url })
+  const app = await startApp(t)
+
+  const response = await postChat(app, { message: 'شنوة الطقس اليوم في تونس؟', context })
+  const data = await response.json()
+
+  assert.equal(response.status, 200)
+  assert.equal(data.search.used, true)
+  assert.equal(data.search.sourcesMissing, false)
+  assert.equal(data.sources.length, 2, 'nested results found, duplicate merged')
+  assert.equal(data.sources[0].title, 'طقس تونس')
+  assert.equal(data.sources[0].url, 'https://weather.example.tn/tunis')
+  assert.equal(data.sources[1].url, 'https://meteo.example.fr/tunis')
+})
+
 test('ordinary questions offer browser_search in auto mode instead of forcing it', async (t) => {
   const stub = await startStub(t, () => ({
     status: 200,
