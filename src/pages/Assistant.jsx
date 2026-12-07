@@ -2,7 +2,13 @@ import { useEffect, useRef, useState } from 'react'
 import Icon from '../components/Icon.jsx'
 import { CURRENT_USER } from '../data/sampleData.js'
 import { useAppData } from '../state/AppDataContext.jsx'
-import { buildAssistantContext, fetchSearchStatus, generateReply, QUICK_PROMPTS } from '../utils/assistant.js'
+import {
+  buildAssistantContext,
+  buildRuleSnapshot,
+  fetchSearchStatus,
+  generateReply,
+  QUICK_PROMPTS,
+} from '../utils/assistant.js'
 import { fetchConversation, fetchConversations, formatWhen, removeConversation } from '../utils/history.js'
 import { initials } from '../utils/format.js'
 import './Assistant.css'
@@ -59,6 +65,49 @@ const STATUS_TEXT = {
 const SAVE_FAILED_NOTICE =
   'الجواب هذا ما تسجّلش في سجل المحادثات (مشكل في التخزين). المحادثة تنجم تكمّل، أما التخزين لازم يتراجع.'
 
+/** The task store the app provider persists to — used to prove a write landed. */
+const TASKS_STORAGE_KEY = 'nayro:tasks:v1'
+
+/** Ids currently persisted, or null when the storage cannot be read at all. */
+const readPersistedTaskIds = () => {
+  try {
+    const raw = window.localStorage.getItem(TASKS_STORAGE_KEY)
+    const parsed = raw ? JSON.parse(raw) : []
+    return Array.isArray(parsed) ? parsed.map((task) => task.id) : null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Wording for a rule-engine write. Success is claimed only for a write the
+ * store actually confirmed; anything else is reported as unconfirmed instead of
+ * pretending it worked.
+ */
+function actionOutcome(applied) {
+  if (!applied) return null
+  if (!applied.confirmed) {
+    return {
+      tone: 'error',
+      text: '⚠️ ما تأكّدتش العملية في مخزن المهام، فما نقولكش أنها صارت. عاود جرّب من صفحة المهام.',
+    }
+  }
+  const storageNote =
+    applied.persisted === false ? ' (التخزين المحلي في هذا المتصفح ما سجّلش)' : ''
+  switch (applied.kind) {
+    case 'create':
+      return { text: `✅ تزادت المهمة «${applied.title}» و تأكّد تخزينها${storageNote}.` }
+    case 'complete':
+      return { text: `✅ تكمّلت المهمة «${applied.title}» و تأكّد التخزين${storageNote}.` }
+    case 'reschedule':
+      return { text: `✅ تبدّل آخر أجل «${applied.title}» لـ ${applied.due} و تأكّد التخزين${storageNote}.` }
+    case 'delete':
+      return { text: `🗑️ تحيّدت المهمة «${applied.title}» و تأكّد الحذف${storageNote}.` }
+    default:
+      return null
+  }
+}
+
 /** A stored message as the chat list renders it. */
 const fromStoredMessage = (message) => ({
   id: message.id,
@@ -74,7 +123,8 @@ const sortSummaries = (items) =>
   [...items].sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime())
 
 export default function Assistant() {
-  const { tasks, events, files, folders } = useAppData()
+  const { tasks, events, files, folders, addTask, updateTask, deleteTask, getSnapshot } =
+    useAppData()
   const [messages, setMessages] = useState(() => [welcomeMessage()])
   const [input, setInput] = useState('')
   const [typing, setTyping] = useState(false)
@@ -233,6 +283,59 @@ export default function Assistant() {
     )
   }
 
+  /**
+   * Applies a rule-engine write and verifies it against the committed store.
+   * Nothing here decides the wording — `actionOutcome` only reports what the
+   * store confirms.
+   */
+  const applyAction = async (action) => {
+    if (!action?.type) return null
+    let applied = null
+
+    if (action.type === 'create_task') {
+      const created = addTask({ ...(action.payload || {}), done: false })
+      applied = { kind: 'create', taskId: created?.id, title: action.payload?.title || '' }
+    } else if (action.type === 'complete_task') {
+      updateTask(action.taskId, { done: true })
+      applied = { kind: 'complete', taskId: action.taskId, title: action.taskTitle }
+    } else if (action.type === 'reschedule_task') {
+      updateTask(action.taskId, { due: action.payload?.due })
+      applied = {
+        kind: 'reschedule',
+        taskId: action.taskId,
+        title: action.taskTitle,
+        due: action.payload?.due,
+      }
+    } else if (action.type === 'delete_task') {
+      deleteTask(action.taskId)
+      applied = { kind: 'delete', taskId: action.taskId, title: action.taskTitle }
+    }
+
+    if (!applied) return null
+
+    // Let React commit the update and the provider persist it, then verify the
+    // real store rather than trusting the intention.
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    const snapshot = typeof getSnapshot === 'function' ? getSnapshot() : { tasks: [] }
+    const stored = snapshot.tasks.find((task) => task.id === applied.taskId)
+
+    const confirmed =
+      applied.kind === 'create'
+        ? Boolean(stored)
+        : applied.kind === 'complete'
+          ? Boolean(stored?.done)
+          : applied.kind === 'reschedule'
+            ? stored?.due === applied.due
+            : !stored
+
+    const persistedIds = readPersistedTaskIds()
+    return {
+      ...applied,
+      confirmed,
+      persisted: persistedIds === null ? null : persistedIds.includes(applied.taskId),
+    }
+  }
+
   const send = async (rawText) => {
     const text = String(rawText ?? input).trim()
     if (!text || pendingRef.current || typing) return
@@ -257,6 +360,13 @@ export default function Assistant() {
         { searchMode, language, conversationId: activeIdRef.current },
       )
       if (!aliveRef.current) return
+      // A deterministic answer may carry a proposed write. Apply it before
+      // rendering so the appended confirmation reflects the store, not the plan.
+      const applied =
+        result.action && !result.action.needsConfirmation ? await applyAction(result.action) : null
+      if (!aliveRef.current) return
+
+      const outcome = actionOutcome(applied)
       setMessages((prev) => [
         ...prev,
         {
@@ -265,8 +375,15 @@ export default function Assistant() {
           text: result.reply,
           sources: result.sources,
           search: result.search,
+          mode: result.mode,
+          intent: result.intent,
+          // Deletions stay pending until the user confirms.
+          action: result.action?.needsConfirmation ? result.action : null,
           time: clockNow(),
         },
+        ...(outcome
+          ? [{ id: nextId(), role: 'assistant', text: outcome.text, tone: outcome.tone, time: clockNow() }]
+          : []),
       ])
       setStatus('ready')
 
@@ -305,6 +422,46 @@ export default function Assistant() {
       pendingRef.current = false
       if (aliveRef.current) setTyping(false)
     }
+  }
+
+  /** Runs a write the assistant asked to confirm (deletions). */
+  const confirmAction = async (message) => {
+    const action = message?.action
+    if (!action || pendingRef.current) return
+    pendingRef.current = true
+    setMessages((prev) =>
+      prev.map((item) => (item.id === message.id ? { ...item, action: null } : item)),
+    )
+    try {
+      const applied = await applyAction(action)
+      if (!aliveRef.current) return
+      const outcome = actionOutcome(applied)
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: nextId(),
+          role: 'assistant',
+          text: outcome?.text || 'ما نجمناش نأكّدو العملية.',
+          tone: outcome?.tone,
+          time: clockNow(),
+        },
+      ])
+    } finally {
+      pendingRef.current = false
+    }
+  }
+
+  /** Drops a pending write without touching the store. */
+  const cancelAction = (message) => {
+    setMessages((prev) => [
+      ...prev.map((item) => (item.id === message.id ? { ...item, action: null } : item)),
+      {
+        id: nextId(),
+        role: 'assistant',
+        text: 'ما عملناش حتى حاجة — المهمة باقية كيما هي.',
+        time: clockNow(),
+      },
+    ])
   }
 
   const handleSubmit = (event) => {
@@ -572,6 +729,31 @@ export default function Assistant() {
                     {message.search?.requested && !message.search.used && !message.search.unavailable && (
                       <p className="msg-note">ما لقيناش مصادر في الويب لهذا السؤال، و ما نعرضولكش روابط مخترعة.</p>
                     )}
+                    {message.mode === 'rules' && (
+                      <p className="msg-note">⚡ جواب مباشر من معطياتك — بلا ذكاء اصطناعي.</p>
+                    )}
+
+                    {message.action?.needsConfirmation && (
+                      <div className="msg-actions">
+                        <button
+                          type="button"
+                          className="msg-action-confirm"
+                          onClick={() => confirmAction(message)}
+                          disabled={typing}
+                        >
+                          أكّد الحذف
+                        </button>
+                        <button
+                          type="button"
+                          className="msg-action-cancel"
+                          onClick={() => cancelAction(message)}
+                          disabled={typing}
+                        >
+                          ألغي
+                        </button>
+                      </div>
+                    )}
+
                     {message.tone === 'error' && message.code === 'quota_exceeded' && (
                       <p className="msg-note">
                         ما عاودناش الطلب وحدنا باش ما نزيدوش نستهلكو الحدّ المجاني — إنت اللي تقرّر وقتاش تعاود.
