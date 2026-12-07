@@ -415,6 +415,9 @@ async function handleAssistantChat(req, res) {
     return sendJson(res, ERRORS.bad_request.status, fail('bad_request'))
   }
 
+  const searchMode = ['multi', 'off', 'auto'].includes(String(body?.searchMode))
+    ? String(body.searchMode)
+    : 'auto'
   const wantsSearch = needsSearch(clip(body?.message, MAX_MESSAGE_CHARS).trim())
   const { messages, message } = buildMessages(body, { forceSearch: wantsSearch })
   if (!message) return sendJson(res, ERRORS.bad_request.status, fail('bad_request'))
@@ -422,15 +425,22 @@ async function handleAssistantChat(req, res) {
   const config = assistantConfig()
   if (!config.configured) return sendJson(res, ERRORS.missing_key.status, fail('missing_key'))
 
+  // Multi-engine mode retrieves with SearXNG first, then asks the model only
+  // to summarise those results.
+  if (searchMode === 'multi') return await handleMultiSearchChat(res, { body, message, config })
+
   const basePayload = { model: config.model, messages, temperature: 0.6, max_tokens: 700 }
+  const searchAllowed = searchMode !== 'off'
 
   // Search is offered on every turn (`auto`) and forced when the user asks for
   // it, so "current" questions are answered from the web instead of memory.
-  let result = await callProvider(config, {
-    ...basePayload,
-    tools: [SEARCH_TOOL],
-    tool_choice: wantsSearch ? 'required' : 'auto',
-  })
+  let result = searchAllowed
+    ? await callProvider(config, {
+        ...basePayload,
+        tools: [SEARCH_TOOL],
+        tool_choice: wantsSearch ? 'required' : 'auto',
+      })
+    : await callProvider(config, basePayload)
   let searchUnavailable = false
 
   if (!result.ok && result.transport) {
@@ -513,12 +523,313 @@ async function handleAssistantChat(req, res) {
     model: config.model,
     sources,
     search: {
-      requested: wantsSearch,
-      used: searchUsed,
+      mode: searchMode,
+      provider: 'groq_browser_search',
+      requested: searchAllowed && wantsSearch,
+      used: searchAllowed && searchUsed,
       unavailable: searchUnavailable,
       // Search ran but the provider returned no linkable sources.
-      sourcesMissing: searchUsed && sources.length === 0,
+      sourcesMissing: searchAllowed && searchUsed && sources.length === 0,
     },
+  })
+}
+
+const LANGUAGE_RULES = {
+  'ar-TN':
+    'جاوب بالدارجة التونسية الطبيعية (كيما يحكي التونسي في حياته اليومية)، ماشي بالفصحى و ماشي بالفرنسية.',
+  en: 'Answer in English.',
+}
+
+/** SearXNG language codes (it does not accept `ar-TN`). */
+const SEARCH_LANGUAGE = { 'ar-TN': 'ar', en: 'en' }
+
+function searchLanguageCode(raw) {
+  const value = String(raw || '').trim()
+  return SEARCH_LANGUAGE[value] || (value === 'ar' ? 'ar' : undefined)
+}
+
+/**
+ * Public view of the SearXNG configuration. Only the hostname is exposed —
+ * never the full URL, token or credentials — so the UI can tell the user
+ * whether multi-engine search is ready without leaking server config.
+ */
+function searxStatusPayload() {
+  const config = searxConfig()
+  return {
+    configured: config.configured,
+    invalid: config.invalid,
+    instance: config.host || null,
+    engines: config.engines,
+    authConfigured: Boolean(config.auth || config.token),
+  }
+}
+
+function searxFailureCode(code) {
+  if (code === 'json_disabled') return 'searxng_json_disabled'
+  if (code === 'rate_limited') return 'searxng_rate_limited'
+  if (code === 'auth_error') return 'searxng_auth_error'
+  if (code === 'invalid_config') return 'searxng_invalid_config'
+  if (code === 'not_configured') return 'searxng_not_configured'
+  return 'searxng_unavailable'
+}
+
+/** Maps a failed provider call onto the Arabic user-facing error catalogue. */
+function respondProviderFailure(res, failure) {
+  if (failure.transport) {
+    console.error('[assistant] provider request failed:', failure.transport, failure.reason)
+    return sendJson(
+      res,
+      failure.transport === 'timeout' ? ERRORS.timeout.status : ERRORS.network_error.status,
+      fail(failure.transport),
+    )
+  }
+
+  const { status, detail, retryAfter } = failure
+  console.error('[assistant] provider responded', status, String(detail || '').slice(0, 200))
+  if (detail === 'empty_reply') return sendJson(res, ERRORS.empty_reply.status, fail('empty_reply'))
+  if (status === 401 || status === 403) {
+    return sendJson(res, ERRORS.auth_error.status, fail('auth_error', { detail }))
+  }
+  if (status === 429) {
+    return sendJson(res, ERRORS.quota_exceeded.status, fail('quota_exceeded', { retryAfter, detail }))
+  }
+  return sendJson(
+    res,
+    ERRORS.upstream_error.status,
+    fail('upstream_error', { upstreamStatus: status, detail }),
+  )
+}
+
+/**
+ * Existing Groq browser search, extracted so multi-engine mode can fall back to
+ * it without duplicating the tool/nudge logic of the default chat path.
+ */
+async function groqBrowserSearchAnswer(config, body) {
+  const { messages } = buildMessages(body, { forceSearch: true })
+  const base = { model: config.model, messages, temperature: 0.6, max_tokens: 700 }
+
+  let result = await callProvider(config, { ...base, tools: [SEARCH_TOOL], tool_choice: 'required' })
+  if (!result.ok && !result.transport && isToolRejection(result)) {
+    result = await callProvider(config, {
+      ...base,
+      messages: nudgeSearch(messages),
+      tools: [SEARCH_TOOL],
+      tool_choice: 'required',
+    })
+  }
+  if (!result.ok) return { ok: false, failure: result }
+
+  const payload = result.data?.choices?.[0]?.message || {}
+  const reply = stripCitationMarkers(payload.content)
+  if (!reply) return { ok: false, failure: { ok: false, status: 200, detail: 'empty_reply' } }
+  return { ok: true, reply, sources: normalizeSources(payload, result.data) }
+}
+
+/**
+ * Builds the prompt that turns retrieved results into a summary. The model is
+ * given the numbered results plus the confirmed engine status, so it can only
+ * credit engines the backend actually saw, and cannot invent facts.
+ */
+function buildGroundedMessages(body, search, language) {
+  const numbered = search.results
+    .slice(0, 8)
+    .map((item, index) => {
+      const engines = item.engines?.length ? ` — محرّكات: ${item.engines.join(', ')}` : ''
+      return `[${index + 1}] ${item.title} — ${item.url}${engines}\n${item.snippet || ''}`.trim()
+    })
+    .join('\n\n')
+
+  const engineLine = [
+    search.enginesUsed.length
+      ? `محرّكات رجّعت نتائج: ${search.enginesUsed.join(', ')}`
+      : 'حتى محرّك ما رجّع نتائج',
+    search.enginesFailed.length
+      ? `محرّكات ما خدمتش: ${search.enginesFailed.map((entry) => `${entry.engine} (${entry.reason})`).join(', ')}`
+      : '',
+    search.enginesMissing.length ? `محرّكات ما ردّتش: ${search.enginesMissing.join(', ')}` : '',
+  ]
+    .filter(Boolean)
+    .join('. ')
+
+  const rules = LANGUAGE_RULES[String(language || '')] || LANGUAGE_RULES['ar-TN']
+
+  const directive = [
+    'المستخدم طلب بحث في الويب على عدّة محرّكات. هذي نتائج حقيقية مرقّمة رجّعها محرّك بحث (SearXNG):',
+    '',
+    numbered || '(ما فماش نتائج)',
+    '',
+    `حالة المحرّكات: ${engineLine}.`,
+    '',
+    'قواعد الجواب:',
+    `- ${rules}`,
+    '- لخّص أهم النقاط من النتائج: 3 إلى 6 نقاط قصيرة، بلا حشو.',
+    '- استعمل فقط المعلومات اللي في النتائج فوق. ما تزيدش معلومات من معرفتك و ما تخترعش أرقام ولا تواريخ.',
+    '- كي تذكر معلومة من نتيجة، اذكر رقمها بين قوسين مربّعين: [1] ولا [2].',
+    '- ما تدّعيش بلي قلّبت في محرّكات أخرى غير المذكورة فوق، و ما تقولش بلي كل المحرّكات خدمت.',
+    '- إذا النتائج ما فيهاش الجواب، قول ذلك بصراحة في جملة وحدة.',
+  ].join('\n')
+
+  const { messages } = buildMessages(body)
+  const [system, ...rest] = messages
+  return [{ role: 'system', content: `${system.content}\n\n${directive}` }, ...rest]
+}
+
+/**
+ * Multi-engine mode: SearXNG retrieves and dedupes, the model only summarises.
+ * If SearXNG is not configured or fails, the answer falls back to Groq browser
+ * search and reports that clearly instead of pretending engines were searched.
+ */
+async function handleMultiSearchChat(res, { body, message, config }) {
+  const searx = searxConfig()
+  const language = String(body?.language || '').trim()
+  const requestedEngines = asArray(body?.engines).slice(0, 8).map((name) => clip(name, 24))
+
+  let search = null
+  let fallbackReason = null
+
+  if (!searx.configured) {
+    fallbackReason = searx.invalid ? 'searxng_invalid_config' : 'searxng_not_configured'
+  } else {
+    search = await searchSearxng(
+      {
+        query: message,
+        engines: requestedEngines.length ? requestedEngines : undefined,
+        language: searchLanguageCode(language),
+      },
+      searx,
+    )
+    if (!search.ok) {
+      console.error(
+        '[assistant] searxng search failed:',
+        search.code,
+        String(search.detail || '').slice(0, 200),
+      )
+      fallbackReason = searxFailureCode(search.code)
+      search = null
+    }
+  }
+
+  if (!search) {
+    const fallback = await groqBrowserSearchAnswer(config, body)
+    if (!fallback.ok) return respondProviderFailure(res, fallback.failure)
+    return sendJson(res, 200, {
+      ok: true,
+      reply: fallback.reply,
+      model: config.model,
+      sources: fallback.sources,
+      search: {
+        mode: 'multi',
+        provider: 'groq_browser_search',
+        requested: true,
+        used: fallback.sources.length > 0,
+        unavailable: false,
+        sourcesMissing: fallback.sources.length === 0,
+        fallback: true,
+        fallbackReason,
+        enginesQueried: [],
+        enginesUsed: [],
+        enginesFailed: [],
+        enginesMissing: [],
+        allEnginesConfirmed: false,
+        resultsCount: 0,
+      },
+    })
+  }
+
+  const sources = search.results.slice(0, MAX_SOURCES).map((item) => ({
+    title: item.title,
+    url: item.url,
+    snippet: item.snippet,
+    engines: item.engines,
+  }))
+
+  const result = await callProvider(config, {
+    model: config.model,
+    messages: buildGroundedMessages(body, search, language),
+    temperature: 0.4,
+    max_tokens: 800,
+  })
+  if (!result.ok) return respondProviderFailure(res, result)
+
+  const reply = stripCitationMarkers(result.data?.choices?.[0]?.message?.content)
+  if (!reply) return sendJson(res, ERRORS.empty_reply.status, fail('empty_reply'))
+
+  return sendJson(res, 200, {
+    ok: true,
+    reply,
+    model: config.model,
+    sources,
+    search: {
+      mode: 'multi',
+      provider: 'searxng',
+      requested: true,
+      used: search.results.length > 0,
+      unavailable: false,
+      sourcesMissing: sources.length === 0,
+      fallback: false,
+      fallbackReason: null,
+      enginesQueried: search.enginesQueried,
+      enginesUsed: search.enginesUsed,
+      enginesFailed: search.enginesFailed,
+      enginesMissing: search.enginesMissing,
+      allEnginesConfirmed: search.allEnginesConfirmed,
+      resultsCount: search.results.length,
+      tookMs: search.tookMs,
+    },
+  })
+}
+
+/** Raw multi-engine search (no model call), used by the UI and for diagnosis. */
+async function handleSearch(req, res) {
+  let body
+  try {
+    body = await readJsonBody(req)
+  } catch {
+    return sendJson(res, ERRORS.bad_request.status, fail('bad_request'))
+  }
+
+  const query = clip(body?.query ?? body?.message, 400).trim()
+  if (!query) return sendJson(res, ERRORS.bad_request.status, fail('bad_request'))
+
+  const config = searxConfig()
+  if (!config.configured) {
+    return sendJson(res, ERRORS.searxng_not_configured.status, {
+      ...fail(config.invalid ? 'searxng_invalid_config' : 'searxng_not_configured'),
+      ...searxStatusPayload(),
+    })
+  }
+
+  const engines = asArray(body?.engines).slice(0, 8).map((name) => clip(name, 24))
+  const result = await searchSearxng(
+    {
+      query,
+      engines: engines.length ? engines : undefined,
+      language: searchLanguageCode(body?.language),
+    },
+    config,
+  )
+
+  if (!result.ok) {
+    console.error('[search] searxng failed:', result.code, String(result.detail || '').slice(0, 200))
+    return sendJson(res, ERRORS.searxng_unavailable.status, {
+      ...fail(searxFailureCode(result.code), { upstreamStatus: result.status, detail: result.detail }),
+      enginesQueried: result.enginesQueried || [],
+    })
+  }
+
+  return sendJson(res, 200, {
+    ok: true,
+    provider: 'searxng',
+    instance: config.host,
+    query,
+    results: result.results,
+    answers: result.answers,
+    enginesQueried: result.enginesQueried,
+    enginesUsed: result.enginesUsed,
+    enginesFailed: result.enginesFailed,
+    enginesMissing: result.enginesMissing,
+    allEnginesConfirmed: result.allEnginesConfirmed,
+    tookMs: result.tookMs,
   })
 }
 
@@ -540,7 +851,19 @@ export function createAppServer({ root = DEFAULT_ROOT } = {}) {
           configured: config.configured,
           provider: 'groq',
           model: config.model,
+          search: searxStatusPayload(),
         })
+      }
+
+      if (url === '/api/search/status' || url.startsWith('/api/search/status?')) {
+        return sendJson(res, 200, { ok: true, ...searxStatusPayload() })
+      }
+
+      if (url === '/api/search' || url.startsWith('/api/search?')) {
+        if (req.method !== 'POST') {
+          return sendJson(res, ERRORS.method_not_allowed.status, fail('method_not_allowed'))
+        }
+        return await handleSearch(req, res)
       }
 
       if (url === '/api/assistant/chat' || url.startsWith('/api/assistant/chat?')) {
