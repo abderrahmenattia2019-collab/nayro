@@ -179,6 +179,10 @@ export function sanitizeData(raw) {
       priority: ['high', 'medium', 'low'].includes(task?.priority) ? task.priority : 'medium',
       due: isValidIso(task?.due) ? String(task.due) : '',
       time: TIME_RE.test(String(task?.time ?? '')) ? String(task.time) : '',
+      duration:
+        Number.isFinite(Number(task?.duration)) && Number(task.duration) > 0 && Number(task.duration) <= 1440
+          ? Math.round(Number(task.duration))
+          : null,
       category: clip(task?.category, 40),
       done: Boolean(task?.done),
     }))
@@ -191,6 +195,13 @@ export function sanitizeData(raw) {
       title: clip(event?.title, 160),
       date: isValidIso(event?.date) ? String(event.date) : '',
       time: TIME_RE.test(String(event?.time ?? '')) ? String(event.time) : '',
+      endTime: TIME_RE.test(String(event?.endTime ?? '')) ? String(event.endTime) : '',
+      duration:
+        Number.isFinite(Number(event?.duration)) && Number(event.duration) > 0 && Number(event.duration) <= 1440
+          ? Math.round(Number(event.duration))
+          : null,
+      source: clip(event?.source, 20),
+      taskId: clip(event?.taskId, 60),
       place: clip(event?.place, 120),
       type: clip(event?.type, 20),
     }))
@@ -299,7 +310,47 @@ const V = {
   next: ['اقرب', 'الجاي', 'القادم', 'جاي', 'next', 'بعدين', 'التالي'],
   freeTime: ['وقت فارغ', 'فراغ', 'وقت حر', 'free time', 'disponible', 'وقت ميت', 'ناقص وقت', 'وقت خالي'],
   recent: ['اخر', 'احدث', 'جديده', 'جدد', 'recent', 'latest', 'اخير', 'جديد'],
-  plan: ['نظم', 'رتب', 'برنامج', 'plan', 'اولويات', 'نبدا', 'خطه', 'تنظيم', 'نظملي', 'رتبلي'],
+  plan: [
+    'نظم',
+    'رتب',
+    'برنامج',
+    'plan',
+    'organize',
+    'organise',
+    'اولويات',
+    'نبدا',
+    'خطه',
+    'تنظيم',
+    'نظملي',
+    'رتبلي',
+    'خططل',
+    'خطط',
+  ],
+  reschedule: [
+    'reschedule',
+    'replan',
+    're-plan',
+    'reprogram',
+    'reprogramme',
+    'reprogrammer',
+    'reorganize',
+    'reorganise',
+    're-organize',
+    're-organise',
+    'عاود جدول',
+    'عاود الجدول',
+    'عاود جدوله',
+    'عاود نظم',
+    'عاود رتب',
+    'عاود برمج',
+    'عاود البرنامج',
+    'جدول من جديد',
+    'رتب من جديد',
+    'نظم من جديد',
+    'برمج من جديد',
+    'اعاده جدوله',
+    'جدوللي من جديد',
+  ],
   create: ['زيد', 'زيدلي', 'اضف', 'اضيف', 'سجل', 'دبر', 'حط', 'create', 'add', 'سجللي', 'زيدها'],
   completeAction: ['كمل', 'خلص', 'اكمل', 'complete', 'كمّل', 'كمله', 'خلصها'],
   delete: ['احذف', 'امسح', 'حيد', 'delete', 'remove', 'اقصي', 'فرغ'],
@@ -331,6 +382,7 @@ const STOP_WORDS = new Set(
     ...V.next,
     ...V.recent,
     ...V.plan,
+    ...V.reschedule,
     ...V.create,
     ...V.completeAction,
     ...V.delete,
@@ -669,6 +721,9 @@ export function detectIntent(message, data) {
 
   // ---- capabilities / help -------------------------------------------------
   if (hasAny(normalised, V.help)) return { intent: 'help', params: {} }
+
+  // ---- automatic rescheduling of the stored plan (never without confirmation) -
+  if (hasAny(normalised, V.reschedule)) return { intent: 'planner_reschedule', params: {} }
 
   // ---- safe actions (delete first: it is the destructive one) --------------
   if (hasAny(normalised, V.delete)) {
@@ -1162,7 +1217,8 @@ function answerHelp() {
     '• مهمة معيّنة: «وقتاش آخر أجل متاع التقرير؟» · «مهمة التقرير تكمّلت؟»',
     '• المواعيد: «مواعيدي اليوم» · «مواعيد غدوة» · «مواعيد هذا الأسبوع» · «أقرب موعد» · «الوقت الفارغ»',
     '• الملفات: «قداش عندي ملفات؟» · «آخر الملفات» · «ملفات الفاتورة»',
-    '• التنظيم: «كيفاش ننظّم نهاري؟»',
+    '• المخطّط اليومي: «نظّم نهاري» · «كيفاش ننظّم نهاري؟» · «خطّط مهام اليوم» · «وريّني الوقت الفارغ» · «عاود جدول مهامي»',
+    '• المخطّط يقترح توقيتات و راحات من المهام و المواعيد الحقيقية، و ما يسجّل شي في الأجندة كان ما تأكّدش.',
     '• و ننجم نزيد و نكمّل و نحيّد المهام: «زيد مهمة نخلص التقرير غدوة» · «كمّل مهمة التقرير» · «حيّد مهمة رتّب المكتب»',
   ])
 }
