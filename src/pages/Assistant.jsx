@@ -103,6 +103,8 @@ function actionOutcome(applied) {
       return { text: `✅ تبدّل آخر أجل «${applied.title}» لـ ${applied.due} و تأكّد التخزين${storageNote}.` }
     case 'delete':
       return { text: `🗑️ تحيّدت المهمة «${applied.title}» و تأكّد الحذف${storageNote}.` }
+    case 'delete_event':
+      return { text: `🗑️ تحيّد الموعد «${applied.title}» و تأكّد الحذف.` }
     default:
       return null
   }
@@ -123,7 +125,7 @@ const sortSummaries = (items) =>
   [...items].sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime())
 
 export default function Assistant() {
-  const { tasks, events, files, folders, addTask, updateTask, deleteTask, getSnapshot } =
+  const { tasks, events, files, folders, addTask, updateTask, deleteTask, deleteEvent, getSnapshot } =
     useAppData()
   const [messages, setMessages] = useState(() => [welcomeMessage()])
   const [input, setInput] = useState('')
@@ -309,6 +311,9 @@ export default function Assistant() {
     } else if (action.type === 'delete_task') {
       deleteTask(action.taskId)
       applied = { kind: 'delete', taskId: action.taskId, title: action.taskTitle }
+    } else if (action.type === 'delete_event') {
+      deleteEvent(action.eventId)
+      applied = { kind: 'delete_event', eventId: action.eventId, title: action.eventTitle }
     }
 
     if (!applied) return null
@@ -316,8 +321,11 @@ export default function Assistant() {
     // Let React commit the update and the provider persist it, then verify the
     // real store rather than trusting the intention.
     await new Promise((resolve) => setTimeout(resolve, 0))
-    const snapshot = typeof getSnapshot === 'function' ? getSnapshot() : { tasks: [] }
-    const stored = snapshot.tasks.find((task) => task.id === applied.taskId)
+    const snapshot = typeof getSnapshot === 'function' ? getSnapshot() : { tasks: [], events: [] }
+    const stored =
+      applied.kind === 'delete_event'
+        ? (snapshot.events || []).find((event) => event.id === applied.eventId)
+        : snapshot.tasks.find((task) => task.id === applied.taskId)
 
     const confirmed =
       applied.kind === 'create'
@@ -328,7 +336,7 @@ export default function Assistant() {
             ? stored?.due === applied.due
             : !stored
 
-    const persistedIds = readPersistedTaskIds()
+    const persistedIds = applied.kind === 'delete_event' ? null : readPersistedTaskIds()
     return {
       ...applied,
       confirmed,
@@ -464,7 +472,7 @@ export default function Assistant() {
       {
         id: nextId(),
         role: 'assistant',
-        text: 'ما عملناش حتى حاجة — المهمة باقية كيما هي.',
+        text: 'ما عملناش حتى حاجة — كل شيء باقي كيما هو.'
         time: clockNow(),
       },
     ])

@@ -671,8 +671,9 @@ export function detectIntent(message, data) {
   if (hasAny(normalised, V.help)) return { intent: 'help', params: {} }
 
   // ---- safe actions (delete first: it is the destructive one) --------------
-  if (hasAny(normalised, V.delete) && (hasTasks || tokens.length > 0)) {
-    return { intent: 'task_delete', params: { tokens } }
+  if (hasAny(normalised, V.delete)) {
+    if (hasEvents && !hasTasks) return { intent: 'event_delete', params: { tokens } }
+    if (hasTasks || tokens.length > 0) return { intent: 'task_delete', params: { tokens } }
   }
 
   if (hasAny(normalised, V.create) && !hasFiles && !hasEvents) {
@@ -1228,6 +1229,35 @@ function resolveSingleTask(data, tokens, { done } = {}) {
   return { task, reply: '', clarification: false }
 }
 
+function resolveSingleEvent(data, tokens) {
+  if (tokens.length === 0) {
+    return {
+      event: null,
+      reply: 'قولّي اسم الموعد اللي تحب تحيّده، مثال: «حيّد موعد اجتماع الفريق».',
+      clarification: true,
+    }
+  }
+  const matches = findEvents(data, tokens)
+  if (matches.length === 0) {
+    return {
+      event: null,
+      reply: `ما لقيتش موعد فيه «${tokens.join(' ')}». قولّي اسم أقرب للموعد.`,
+      clarification: true,
+    }
+  }
+  if (matches.length > 1) {
+    return {
+      event: null,
+      reply: bullets([
+        `فمّا ${eventLabel(matches.length)} فيهم «${tokens.join(' ')}». أمّال أي واحد بالضبط؟`,
+        ...matches.slice(0, 4).map((event) => `• «${event.title}» — ${event.date}`),
+      ]),
+      clarification: true,
+    }
+  }
+  return { event: matches[0], reply: '', clarification: false }
+}
+
 function buildAction(intent, data, params) {
   if (intent === 'task_create') return actionReplyCreate(params, data)
 
@@ -1262,6 +1292,24 @@ function buildAction(intent, data, params) {
         needsConfirmation: true,
         taskId: task.id,
         taskTitle: task.title,
+      },
+    }
+  }
+
+  if (intent === 'event_delete') {
+    const resolved = resolveSingleEvent(data, params.tokens)
+    if (!resolved.event) return { intent, reply: resolved.reply, clarification: resolved.clarification, action: null }
+    const event = resolved.event
+    const when = `${formatLongIso(event.date)}${event.time ? ` على ${event.time}` : ''}`
+    return {
+      intent,
+      clarification: false,
+      reply: `متأكد تحب تحيّد الموعد «${event.title}» (${when})؟ الحذف ما يترجعش — أكّد ولا ألغي.`,
+      action: {
+        type: 'delete_event',
+        needsConfirmation: true,
+        eventId: event.id,
+        eventTitle: event.title,
       },
     }
   }
@@ -1336,7 +1384,7 @@ export function answerQuestion({ message, data, dataPresent = true } = {}) {
     files: snapshot.files.length,
   }
 
-  const actionIntents = ['task_create', 'task_complete', 'task_delete', 'task_reschedule']
+  const actionIntents = ['task_create', 'task_complete', 'task_delete', 'task_reschedule', 'event_delete']
   if (actionIntents.includes(detected.intent)) {
     const built = buildAction(detected.intent, snapshot, detected.params)
     return {
