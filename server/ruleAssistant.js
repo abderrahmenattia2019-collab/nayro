@@ -604,6 +604,7 @@ function extractTitle(message) {
       const normalised = normalizeText(word)
       if (!normalised) return false
       if (STOP_WORDS.has(normalised)) return false
+      if (/^\d{1,2}([:h]\d{2})?$/.test(word.replace(/[^0-9:h]/gi, ''))) return false
       if (/^\d{1,2}([:h]\d{2})?$/.test(normalised)) return false
       if (V.today.includes(normalised) || V.tomorrow.includes(normalised)) return false
       return true
