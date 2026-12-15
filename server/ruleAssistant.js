@@ -24,6 +24,7 @@ const MAX_TEXT = 200
 const DAY_MS = 24 * 60 * 60 * 1000
 const ISO_RE = /^\d{4}-\d{2}-\d{2}$/
 const TIME_RE = /^([01]?\d|2[0-3]):[0-5]\d$/
+import { generatePlan, rescheduleProposal, minutesToTime as plannerMinutesToTime } from './planner.js'
 
 export const MONTHS = [
   'جانفي',
@@ -1157,56 +1158,150 @@ function answerFilesSearch(data, tokens) {
   ])
 }
 
+/* ------------------------------------------------------------------ *
+ * Smart Daily Planner (deterministic, no external AI API)
+ * ------------------------------------------------------------------ */
+
+const localNowMinutes = (snapshot) => {
+  const offset = Number.isFinite(Number(snapshot.timezoneOffsetMinutes))
+    ? Number(snapshot.timezoneOffsetMinutes)
+    : 0
+  const local = new Date(Date.now() - offset * 60000)
+  return local.getUTCHours() * 60 + local.getUTCMinutes()
+}
+
+const plannerInput = (snapshot) => ({
+  today: snapshot.today,
+  nowMinutes: localNowMinutes(snapshot),
+  tasks: snapshot.tasks,
+  events: snapshot.events,
+})
+
+const rangeText = (start, end) => `${plannerMinutesToTime(start)}–${plannerMinutesToTime(end)}`
+
+const UNSCHEDULED_REASONS = {
+  day_over: 'وقت النهار وفى على البرنامج',
+  too_long: 'المدة أطول من الوقت المتوفّر',
+  no_time: 'ما فماش وقت كافي بين المواعيد',
+}
+
+function plannerAction(date, entries, removeEventIds = []) {
+  return {
+    type: 'apply_plan',
+    needsConfirmation: true,
+    date,
+    entries: entries.map((item) => ({
+      taskId: item.taskId,
+      start: item.time,
+      duration: item.duration,
+    })),
+    removeEventIds,
+  }
+}
+
 function answerDailyPlan(data) {
-  const { today } = data
-  const candidates = data.tasks
-    .filter((task) => !task.done && (!task.due || task.due <= today))
-    .sort((a, b) => {
-      const aOverdue = a.due && a.due < today ? 0 : 1
-      const bOverdue = b.due && b.due < today ? 0 : 1
-      if (aOverdue !== bOverdue) return aOverdue - bOverdue
-      const byPriority = PRIORITY_WEIGHT[a.priority] - PRIORITY_WEIGHT[b.priority]
-      if (byPriority !== 0) return byPriority
-      return (a.time || '99:99').localeCompare(b.time || '99:99')
-    })
+  const plan = generatePlan(plannerInput(data))
+  const lines = []
+  lines.push(`خطّة ${formatIso(plan.date)} — نافذة النهار ${plan.window.time}–${plan.window.endTime}:`)
 
-  const todayEvents = data.events.filter((event) => event.date === today).sort(sortByTimeThenTitle)
+  const overviewBits = []
+  if (plan.scheduledExisting.length > 0) overviewBits.push(`حصص برنامج مسجّلة: ${plan.scheduledExisting.length}`)
+  if (plan.overdue.length > 0) overviewBits.push(`مهام متأخرة: ${plan.overdue.length}`)
+  overviewBits.push(`مهام باقية اليوم: ${plan.proposal.length + plan.unscheduled.length}`)
+  lines.push(`نظرة اليوم: ${overviewBits.join(' · ')}.`)
+  lines.push(
+    `الوقت المتاح: ${plan.totals.effectiveMinutes} دقيقة · محجوز للمقترح: ${plan.totals.plannedMinutes} دقيقة · راحات: ${plan.totals.breakMinutes} دقيقة · الوقت الحر: ${plan.totals.freeMinutes} دقيقة.`,
+  )
 
-  if (candidates.length === 0 && todayEvents.length === 0) {
-    return 'ما فماش مهام ولا مواعيد مسجّلين لليوم، فما عندي ما نرتّب. زيد مهامك و نرجعو ننظّمو.'
+  if (plan.calendarEvents.length > 0) {
+    lines.push('المواعيد المثبتة اليوم (من الأجندة — ماشي اقتراح):')
+    for (const event of plan.calendarEvents) {
+      lines.push(`• ${rangeText(event.start, event.end)} — ${event.title}`)
+    }
+    lines.push('')
+  } else {
+    lines.push('ما فماش مواعيد مثبتة اليوم في الأجندة.')
   }
 
-  const lines = []
-
-  if (todayEvents.length > 0) {
-    lines.push('المواعيد المثبتة اليوم (من الأجندة — ماشي اقتراح):')
-    for (const event of todayEvents) {
-      lines.push(`• ${event.time ? `${event.time} — ` : ''}${event.title}${event.place ? ` (${event.place})` : ''}`)
+  if (plan.scheduledExisting.length > 0) {
+    lines.push('حصص البرنامج المسجّلة من قبل (ما نعاودوش نقترحوها):')
+    for (const entry of plan.scheduledExisting) {
+      lines.push(`• ${rangeText(entry.start, entry.end)} — ${entry.title}`)
     }
     lines.push('')
   }
 
-  if (candidates.length === 0) {
-    lines.push('ما فماش مهام باقية لليوم ولا آجالها فاتت، فالنهار محسوب على المواعيد فقط.')
-    return bullets(lines)
+  const remaining = plan.proposal.length + plan.unscheduled.length
+  if (remaining === 0) {
+    lines.push('ما فماش مهام باقية لليوم ولا مواعيد، فما عندي ما نرتّب توّا. زيد مهامك و نرجعو ننظّمو.')
+    return { reply: bullets(lines), action: null, meta: { proposed: 0, unscheduled: 0 } }
   }
 
-  lines.push('ترتيب مقترح لمهام اليوم (اقتراح من نايرو، ماشي مواعيد مسجّلة):')
-  candidates.slice(0, 7).forEach((task, index) => {
-    const reason = task.due && task.due < today
-      ? `آخر أجلها فات (${formatIso(task.due)})`
-      : task.priority === 'high'
-        ? 'أولوية عالية'
-        : task.time
-          ? `مسجّلة على ${task.time}`
-          : 'أولوية متوسطة/ضعيفة'
-    lines.push(`${index + 1}. «${task.title}» — ${reason}`)
-  })
-  if (candidates.length > 7) lines.push(`و ${candidates.length - 7} مهام أخرى بعد هاذم.`)
+  if (plan.proposal.length > 0) {
+    lines.push('ترتيب مقترح لمهام اليوم (اقتراح من نايرو، ماشي مواعيد مسجّلة):')
+    plan.proposal.forEach((item, index) => {
+      const tags = [priorityLabel(item.priority)]
+      if (item.overdue) tags.push('آخر أجلها فات')
+      else if (item.due === plan.date) tags.push('آخر أجل اليوم')
+      if (item.durationEstimated) tags.push('مدة تقديرية')
+      const late = item.pastDeadline ? ' ⚠️ بعد آخر أجلها' : ''
+      lines.push(
+        `${index + 1}. «${item.title}» — ${item.time}–${item.endTime} (${item.duration} د · ${tags.join(' · ')})${late}`,
+      )
+    })
+    lines.push('')
+  }
+
+  if (plan.breaks.length > 0) {
+    lines.push(`راحات مقترحة: ${plan.breaks.map((item) => `${item.time}–${item.endTime}`).join(' · ')}`)
+  }
+
+  if (plan.unscheduled.length > 0) {
+    lines.push('ما لقيناش وقت ليها اليوم:')
+    for (const item of plan.unscheduled) {
+      lines.push(`• «${item.title}» — ${UNSCHEDULED_REASONS[item.reason] || 'ما لقيناش وقت ليها'}`)
+    }
+  }
+
+  if (plan.staleEntries.length > 0) {
+    lines.push('فمّا حصص قديمة في البرنامج ولّات ما صالحةش — قولّي «عاود جدول مهامي» باش تشوف التغييرات.')
+  }
+
+  for (const warning of plan.warnings) lines.push(`ℹ️ ${warning}`)
+  for (const conflict of plan.conflicts) lines.push(`⚠️ ${conflict.message}`)
 
   lines.push('')
-  lines.push('الترتيب مبني على الآجال و الأولويات و المواعيد الموجودة — ما نخترعش توقيتات جديدة.')
-  return bullets(lines)
+  lines.push('ما نخترعوش مهام ولا مواعيد. باش تسجّل المقترح في الأجندة أكّد تحت، أو من صفحة «المخطّط اليومي».')
+  return {
+    reply: bullets(lines),
+    action: plan.proposal.length > 0 ? plannerAction(plan.date, plan.proposal, []) : null,
+    meta: { proposed: plan.proposal.length, unscheduled: plan.unscheduled.length },
+  }
+}
+
+function answerPlannerReschedule(data) {
+  const proposal = rescheduleProposal(plannerInput(data))
+  if (!proposal.hasChanges) {
+    return {
+      reply: bullets([
+        'البرنامج المسجّل في الأجندة مازالو صالح حسب المعطيات الحالية — ما فماش تغيير لازم.',
+        'المواعيد العادية ما نمسّوهاش. كان تبدّل شي مهمة ولا موعد، عاود اسألني.',
+      ]),
+      action: null,
+      meta: { changes: 0 },
+    }
+  }
+  const lines = [
+    'لقيت تغييرات في البرنامج المسجّل (مقترح — ما طبّقنا شي):',
+    ...proposal.changes.map((change) => `• ${change.message}`),
+    '',
+    'باش نطبّقو التغييرات أكّد تحت. المواعيد العادية في الأجندة ما نمسّوهاش.',
+  ]
+  return {
+    reply: bullets(lines),
+    action: plannerAction(proposal.date, proposal.entries, proposal.removeEventIds),
+    meta: { changes: proposal.changes.length, counts: proposal.counts },
+  }
 }
 
 function answerHelp() {
@@ -1440,6 +1535,20 @@ export function answerQuestion({ message, data, dataPresent = true } = {}) {
     files: snapshot.files.length,
   }
 
+  // ---- Smart Daily Planner (purely deterministic, never calls a model) ------
+  if (detected.intent === 'daily_plan' || detected.intent === 'planner_reschedule') {
+    const planned =
+      detected.intent === 'planner_reschedule' ? answerPlannerReschedule(snapshot) : answerDailyPlan(snapshot)
+    return {
+      handled: true,
+      intent: detected.intent,
+      reply: clip(planned.reply, 4000),
+      action: planned.action || null,
+      clarification: false,
+      meta: { ...meta, ...planned.meta },
+    }
+  }
+
   const actionIntents = ['task_create', 'task_complete', 'task_delete', 'task_reschedule', 'event_delete']
   if (actionIntents.includes(detected.intent)) {
     const built = buildAction(detected.intent, snapshot, detected.params)
@@ -1462,9 +1571,6 @@ export function answerQuestion({ message, data, dataPresent = true } = {}) {
       break
     case 'daily_overview':
       reply = answerDailyOverview(snapshot, detected.params?.date)
-      break
-    case 'daily_plan':
-      reply = answerDailyPlan(snapshot)
       break
     case 'tasks_pending':
       reply = answerTasksPending(snapshot)
