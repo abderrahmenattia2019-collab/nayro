@@ -357,7 +357,13 @@ export default function Assistant() {
         text,
         buildAssistantContext({ tasks, events, files, folders }),
         history,
-        { searchMode, language, conversationId: activeIdRef.current },
+        {
+          searchMode,
+          language,
+          conversationId: activeIdRef.current,
+          // The caller's own records for the deterministic rule answers (no model).
+          data: buildRuleSnapshot({ tasks, events, files, folders }),
+        },
       )
       if (!aliveRef.current) return
       // A deterministic answer may carry a proposed write. Apply it before

@@ -566,12 +566,12 @@ async function handleAssistantChat(req, res) {
   // Deterministic answers from the caller's OWN data come first: they need no
   // model, so they keep working when the key is missing, the free quota is
   // exhausted or the provider is unreachable. Unsupported questions fall
-  // through to the model below.
-  const ruleAnswer = answerQuestion({
-    message,
-    data: body?.data,
-    dataPresent: body?.data !== undefined && body?.data !== null,
-  })
+  // through to the model below. Requests without a data snapshot (older
+  // clients, API callers) keep the previous provider-only behaviour.
+  const hasDataSnapshot = body?.data !== undefined && body?.data !== null
+  const ruleAnswer = hasDataSnapshot
+    ? answerQuestion({ message, data: body.data, dataPresent: true })
+    : { handled: false }
 
   if (ruleAnswer.handled) {
     return sendJson(res, 200, {
