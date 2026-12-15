@@ -105,6 +105,12 @@ function actionOutcome(applied) {
       return { text: `🗑️ تحيّدت المهمة «${applied.title}» و تأكّد الحذف${storageNote}.` }
     case 'delete_event':
       return { text: `🗑️ تحيّد الموعد «${applied.title}» و تأكّد الحذف.` }
+    case 'apply_plan':
+      return {
+        text: `✅ تسجّل البرنامج في الأجندة: ${applied.added} حصة جديدة${applied.removed ? ` و تحيّدت ${applied.removed} حصة قديمة` : ''} — المواعيد العادية ما تمسّتش${storageNote}.`,
+      }
+    case 'apply_plan_failed':
+      return { tone: 'error', text: `⚠️ ما تسجّلش البرنامج: ${applied.message}` }
     default:
       return null
   }
@@ -125,8 +131,18 @@ const sortSummaries = (items) =>
   [...items].sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime())
 
 export default function Assistant() {
-  const { tasks, events, files, folders, addTask, updateTask, deleteTask, deleteEvent, getSnapshot } =
-    useAppData()
+  const {
+    tasks,
+    events,
+    files,
+    folders,
+    addTask,
+    updateTask,
+    deleteTask,
+    deleteEvent,
+    applyPlannerSchedule,
+    getSnapshot,
+  } = useAppData()
   const [messages, setMessages] = useState(() => [welcomeMessage()])
   const [input, setInput] = useState('')
   const [typing, setTyping] = useState(false)
@@ -314,9 +330,63 @@ export default function Assistant() {
     } else if (action.type === 'delete_event') {
       deleteEvent(action.eventId)
       applied = { kind: 'delete_event', eventId: action.eventId, title: action.eventTitle }
+    } else if (action.type === 'apply_plan') {
+      // The server re-validates the approved slots against the current records
+      // before anything reaches the calendar.
+      try {
+        const response = await fetch('/api/planner/apply', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            data: buildRuleSnapshot({ tasks, events, files, folders }),
+            date: action.date,
+            entries: action.entries || [],
+            removeEventIds: action.removeEventIds || [],
+          }),
+        })
+        const payload = await response.json().catch(() => null)
+        if (!response.ok || !payload?.ok || !payload.result) {
+          applied = {
+            kind: 'apply_plan_failed',
+            message: payload?.error?.message || 'السيرفر ما قبلش البرنامج.',
+          }
+        } else if (payload.result.rejected?.length > 0) {
+          applied = {
+            kind: 'apply_plan_failed',
+            message: payload.result.rejected[0].message || 'فمّا حصة ما ولّاتش صالحة.',
+          }
+        } else {
+          const stored = applyPlannerSchedule({
+            events: payload.result.events,
+            removeEventIds: payload.result.removedEventIds,
+            date: payload.result.date,
+          })
+          applied = {
+            kind: 'apply_plan',
+            date: payload.result.date,
+            expectedIds: stored.added.map((event) => event.id),
+            removedIds: payload.result.removedEventIds || [],
+            added: stored.added.length,
+            removed: stored.removed,
+          }
+        }
+      } catch {
+        applied = { kind: 'apply_plan_failed', message: 'ما وصلناش للسيرفر. عاود جرّب.' }
+      }
     }
 
     if (!applied) return null
+
+    if (applied.kind === 'apply_plan') {
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      const live = typeof getSnapshot === 'function' ? getSnapshot() : { events: [] }
+      const liveIds = new Set((live.events || []).map((event) => event.id))
+      const confirmed =
+        applied.expectedIds.every((id) => liveIds.has(id)) &&
+        applied.removedIds.every((id) => !liveIds.has(id))
+      return { ...applied, confirmed, persisted: null }
+    }
+    if (applied.kind === 'apply_plan_failed') return applied
 
     // Let React commit the update and the provider persist it, then verify the
     // real store rather than trusting the intention.
@@ -755,7 +825,7 @@ export default function Assistant() {
                           onClick={() => confirmAction(message)}
                           disabled={typing}
                         >
-                          أكّد الحذف
+                          {message.action?.type === 'apply_plan' ? 'أكّد و طبّق البرنامج' : 'أكّد الحذف'}
                         </button>
                         <button
                           type="button"
