@@ -15,6 +15,12 @@ import { fileURLToPath } from 'node:url'
 import { searchSearxng, searxConfig } from './server/searxng.js'
 import { createHistoryStore, StoreError } from './server/historyStore.js'
 import { answerQuestion } from './server/ruleAssistant.js'
+import {
+  checkDraft,
+  generatePlan,
+  rescheduleProposal,
+  validateApply,
+} from './server/planner.js'
 
 const HERE = fileURLToPath(new URL('.', import.meta.url))
 const DEFAULT_ROOT = join(HERE, 'dist')
@@ -1255,6 +1261,53 @@ async function finishTurn(turn, payload) {
   }
 }
 
+/* ------------------------------------------------------------------ *
+ * Smart Daily Planner (deterministic — no external AI service)
+ *
+ * Every planner endpoint receives the caller's own tasks/events snapshot
+ * from the browser and runs the pure algorithm in server/planner.js. The
+ * server validates the approved schedule again before it can reach the
+ * calendar, so nothing is invented and existing events are never touched.
+ * ------------------------------------------------------------------ */
+
+async function handlePlanner(req, res, mode) {
+  let body
+  try {
+    body = await readJsonBody(req)
+  } catch (error) {
+    const tooLarge = error?.code === 'body_too_large'
+    return sendJson(res, tooLarge ? 413 : ERRORS.bad_request.status, fail('bad_request'))
+  }
+
+  const input = body && typeof body === 'object' ? body : {}
+  const data = input.data && typeof input.data === 'object' ? input.data : input
+  const base = {
+    tasks: Array.isArray(data.tasks) ? data.tasks : [],
+    events: Array.isArray(data.events) ? data.events : [],
+    today: data.today,
+    nowMinutes: input.nowMinutes ?? data.nowMinutes,
+    window: input.window ?? data.window,
+    date: input.date ?? data.date ?? data.today,
+  }
+
+  if (mode === 'generate') {
+    return sendJson(res, 200, { ok: true, plan: generatePlan(base) })
+  }
+  if (mode === 'reschedule') {
+    return sendJson(res, 200, { ok: true, proposal: rescheduleProposal(base) })
+  }
+
+  const applyInput = {
+    ...base,
+    entries: Array.isArray(input.entries) ? input.entries : [],
+    removeEventIds: Array.isArray(input.removeEventIds) ? input.removeEventIds : [],
+  }
+  if (mode === 'validate') {
+    return sendJson(res, 200, { ok: true, check: checkDraft(applyInput) })
+  }
+  return sendJson(res, 200, { ok: true, result: validateApply(applyInput) })
+}
+
 function resolveSafe(root, urlPath) {
   const clean = normalize(decodeURIComponent(urlPath.split('?')[0])).replace(/^([.]{2}[/\\])+/, '')
   const target = join(root, clean)
@@ -1293,6 +1346,19 @@ export function createAppServer({ root = DEFAULT_ROOT } = {}) {
           return sendJson(res, ERRORS.method_not_allowed.status, fail('method_not_allowed'))
         }
         return await handleAssistantChat(req, res)
+      }
+
+      const plannerMode = {
+        '/api/planner/generate': 'generate',
+        '/api/planner/reschedule': 'reschedule',
+        '/api/planner/validate': 'validate',
+        '/api/planner/apply': 'apply',
+      }[url.split('?')[0] || '']
+      if (plannerMode) {
+        if (req.method !== 'POST') {
+          return sendJson(res, ERRORS.method_not_allowed.status, fail('method_not_allowed'))
+        }
+        return await handlePlanner(req, res, plannerMode)
       }
 
       if (url === '/api/conversations' || url.startsWith('/api/conversations?')) {

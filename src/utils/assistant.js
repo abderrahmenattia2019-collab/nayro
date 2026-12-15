@@ -76,6 +76,8 @@ export function buildRuleSnapshot({ tasks = [], events = [], files = [], folders
       priority: task.priority,
       due: task.due,
       time: task.time,
+      due: task.due,
+      duration: task.duration ?? null,
       done: Boolean(task.done),
     })),
     events: events.slice(0, 300).map((event) => ({
@@ -83,7 +85,11 @@ export function buildRuleSnapshot({ tasks = [], events = [], files = [], folders
       title: event.title,
       date: event.date,
       time: event.time,
+      endTime: event.endTime,
       place: event.place,
+      duration: event.duration ?? null,
+      source: event.source,
+      taskId: event.taskId,
     })),
     files: files.slice(0, 600).map((file) => ({
       id: file.id,

@@ -173,6 +173,45 @@ export function AppDataProvider({ children }) {
     [notify],
   )
 
+  /**
+   * Persists an approved planner schedule into the calendar.
+   *
+   * Only events returned by the server-side validation (source:'planner')
+   * are added, and only planner-owned ids are ever removed — a regular
+   * calendar event can never be modified or deleted from here. Entries already
+   * stored for the same task on the same date are replaced so re-applying a
+   * plan never creates duplicates.
+   */
+  const applyPlannerSchedule = useCallback(
+    ({ events: added = [], removeEventIds = [], date = '' } = {}) => {
+      const removeIds = new Set(removeEventIds)
+      const incoming = (Array.isArray(added) ? added : []).filter(
+        (event) => event && event.id && event.source === 'planner' && event.taskId,
+      )
+      const incomingTaskIds = new Set(incoming.map((event) => event.taskId))
+      const current = eventsRef.current
+
+      const kept = current.filter((event) => {
+        if (event.source !== 'planner') return true
+        if (removeIds.has(event.id)) return false
+        if (date && event.date === date && incomingTaskIds.has(event.taskId)) return false
+        return true
+      })
+      const existingIds = new Set(kept.map((event) => event.id))
+      const fresh = incoming.filter((event) => !existingIds.has(event.id))
+      const next = [...kept, ...fresh].sort(sortByDateAndTime)
+
+      eventsRef.current = next
+      persistEvents(next)
+      setEvents(next)
+      if (fresh.length > 0 || kept.length !== current.length) {
+        notify(`تسجّل البرنامج في الأجندة (${fresh.length} حصة) 📅`, 'success')
+      }
+      return { added: fresh, removed: current.length - kept.length }
+    },
+    [notify],
+  )
+
   const resetSampleData = useCallback(() => {
     setTasks(sampleTasks)
     notify('رجّعنا المعطيات التجريبية 🔄')
@@ -221,6 +260,7 @@ export function AppDataProvider({ children }) {
       addEvent,
       updateEvent,
       deleteEvent,
+      applyPlannerSchedule,
       resetSampleData,
     }),
     [
@@ -241,6 +281,7 @@ export function AppDataProvider({ children }) {
       addEvent,
       updateEvent,
       deleteEvent,
+      applyPlannerSchedule,
       resetSampleData,
     ],
   )
