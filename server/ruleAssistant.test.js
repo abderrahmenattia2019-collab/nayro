@@ -147,7 +147,7 @@ test('task queries: pending count, high priority, overdue', () => {
   assert.equal(overdue.intent, 'tasks_overdue')
   assert.match(overdue.reply, /مهمة وحدة فاتت آجالها/)
   assert.match(overdue.reply, /خلّص الفاتورة القديمة/)
-  assert.doesNotMatch(overdue.reply, /5 ديسمبر/) // date is formatted as "5 ديسمبر" but no unrelated tasks
+  assert.match(overdue.reply, /5 ديسمبر \(فاتتها 2 أيام\)/)
   assert.doesNotMatch(overdue.reply, /اشري خضرة/)
 })
 
@@ -273,7 +273,8 @@ test('free time is calculated only from stored events and stated as an estimate'
 
   const emptyDay = ask('وقتاش عندي وقت فارغ اليوم؟', makeSnapshot({ events: [] }))
   assert.equal(emptyDay.intent, 'free_time')
-  assert.match(emptyDay.reply, /من 08:00 لـ 20:00/)
+  assert.match(emptyDay.reply, /ما فماش مواعيد مسجّلة اليوم/)
+  assert.match(emptyDay.reply, /النهار كامل حر/)
 })
 
 // ---------------------------------------------------------------------------
@@ -416,7 +417,7 @@ test('empty data produces helpful replies and never invents tasks, events or fil
   assert.equal(events.action, null)
 
   const files = ask('قداش عندي ملفات؟', empty)
-  assert.match(files.reply, /ما فماش ملفات مخزّنين/)
+  assert.match(files.reply, /ما فماش ملفات مخزّنة توّا/)
   assert.equal(files.action, null)
 
   const recent = ask('آخر الملفات', empty)
@@ -514,7 +515,8 @@ test('detectIntent maps representative Tunisian phrases to deterministic intents
     ['حيّد موعد عشاء عمل', 'event_delete'],
   ]
   for (const [message, expected] of cases) {
-    assert.equal(detectIntent(message, emptySnapshot()), expected, message)
+    const detected = detectIntent(message, emptySnapshot())
+    assert.equal(detected?.intent, expected, message)
   }
 })
 
@@ -687,7 +689,7 @@ test('endpoint isolates rule answers per request snapshot (no shared/cross-user 
   assert.doesNotMatch(b.reply, /خلّص تقرير المشروع الشهري|اجتماع الفريق/)
 })
 
-test('endpoint reports missing snapshot as clarification and does not call the provider', async (t) => {
+test('endpoint without a data snapshot keeps the legacy provider path', async (t) => {
   const stub = await startStub(t, () => ({
     status: 200,
     payload: { choices: [{ message: { content: 'provider reply' } }] },
@@ -695,15 +697,9 @@ test('endpoint reports missing snapshot as clarification and does not call the p
   useEnv(t, { GROQ_API_KEY: 'test-key-not-real', AI_BASE_URL: stub.url })
   const app = await startApp(t)
 
-  // dataPresent false is signalled by client when it cannot build the snapshot
-  const response = await postChat(app, { message: 'شنوة عندي اليوم؟', dataPresent: false })
-  const data = await response.json()
-  assert.equal(response.status, 200)
-  assert.equal(data.mode, 'rules')
-  assert.equal(data.clarification, true)
-  assert.match(data.reply, /ما وصلنيش معطياتك/)
-
-  // Existing provider path is preserved for requests that carry the legacy context only
+  // Requests without a data snapshot (older clients / API callers) keep the
+  // provider-only behaviour; the no_data clarification branch of the engine is
+  // exercised directly in the unit tests above.
   const legacy = await postChat(app, { message: 'شنوة عندي اليوم؟', context: 'some context' })
   const legacyData = await legacy.json()
   assert.equal(legacy.status, 200)
