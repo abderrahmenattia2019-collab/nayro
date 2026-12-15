@@ -98,7 +98,7 @@ function parseWindow(raw) {
     if (parsed !== null) end = parsed
   }
 
-  start = Math.max(0, Math.min(React_NOOP_MINUTES, start))
+  start = Math.max(0, Math.min(23 * 60, start))
   end = Math.max(0, Math.min(24 * 60, end))
   if (end - start < 60) {
     start = DEFAULT_WINDOW.start
@@ -106,8 +106,6 @@ function parseWindow(raw) {
   }
   return { start, end }
 }
-
-const React_NOOP_MINUTES = 24 * 60 - 60 // latest allowed window start (23:00)
 
 function sanitizeDuration(raw, { fallback = null } = {}) {
   if (raw === null || raw === undefined || raw === '') return fallback
@@ -605,12 +603,16 @@ export function generatePlan(raw) {
       })
       if (breakSlot !== null) {
         const afterBreak = breakSlot + BREAK_MINUTES
+        const shiftLimit =
+          deadlineMinutes !== null && slot + duration <= deadlineMinutes
+            ? deadlineMinutes
+            : window.end
         const shifted = findEarliestSlot({
           from: afterBreak,
           duration,
           busy,
           windowEnd: window.end,
-          latestEnd: slot + duration > deadlineMinutes ? window.end : deadlineMinutes ?? window.end,
+          latestEnd: shiftLimit,
         })
         if (shifted !== null && (deadlineMinutes === null || shifted + duration <= deadlineMinutes)) {
           breaks.push({
