@@ -291,7 +291,7 @@ const V = {
     'امتي',
     'متي',
     'deadline',
-    'موعد نهائي',
+    'موعد نهايي',
     'تاريخ الاستحقاق',
     'وقت الاجل',
     'اجلها',
@@ -304,7 +304,7 @@ const V = {
   completeAction: ['كمل', 'خلص', 'اكمل', 'complete', 'كمّل', 'كمله', 'خلصها'],
   delete: ['احذف', 'امسح', 'حيد', 'delete', 'remove', 'اقصي', 'فرغ'],
   edit: ['بدل', 'عدل', 'غير', 'reschedule', 'update', 'edit', 'اجل', 'مدد', 'خلي'],
-  help: ['شنوه تنجم', 'شنوه تعرف', 'شتعرف', 'شنوة تنجم', 'كيفاش نستعملك', 'help', 'مساعدة', 'شنو تنجم'],
+  help: ['شنوه تنجم', 'شنوه تعرف', 'شتعرف', 'شنوه تسال', 'كيفاش نستعملك', 'help', 'مساعده', 'شنو تنجم'],
   today: ['اليوم', 'لليوم', 'هاليوم', 'النهار', 'نهار اليوم', 'توا', 'توه'],
   tomorrow: ['غدوه', 'غدا', 'بكره', 'غدوه', 'tomorrow'],
   week: ['هذا الاسبوع', 'الاسبوع', 'هالاسبوع', 'الاسبوع هذا', 'اسبوع', 'week'],
@@ -702,15 +702,14 @@ export function detectIntent(message, data) {
 
   // ---- daily organisation --------------------------------------------------
   if (hasAny(normalised, V.plan)) return { intent: 'daily_plan', params: {} }
+  // Free-time questions mention today/tomorrow and must win over the overview.
+  if (hasAny(normalised, V.freeTime)) return { intent: 'free_time', params: {} }
 
   // ---- daily overview ------------------------------------------------------
   if (
     hasAny(normalised, V.summary) ||
-    (wantsToday && !hasFiles && !hasEvents && !hasCount && !hasTasks && !question)
+    (wantsToday && !hasFiles && !hasEvents && !hasCount && !hasTasks && !hasAny(normalised, V.next) && !question)
   ) {
-    return { intent: 'daily_overview', params: {} }
-  }
-  if (wantsToday && (hasTasks || hasEvents) && !hasCount && !hasAny(normalised, V.deadline)) {
     return { intent: 'daily_overview', params: {} }
   }
   if (
@@ -745,7 +744,6 @@ export function detectIntent(message, data) {
     if (hasCount) return { intent: 'events_today', params: {} }
   }
 
-  if (hasAny(normalised, V.freeTime)) return { intent: 'free_time', params: {} }
   if (hasAny(normalised, V.next) && (hasEvents || hasTasks)) return { intent: 'next_event', params: {} }
 
   // ---- tasks ---------------------------------------------------------------
