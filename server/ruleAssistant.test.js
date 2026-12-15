@@ -433,7 +433,8 @@ test('empty data produces helpful replies and never invents tasks, events or fil
 
   const free = ask('وقتاش عندي وقت فارغ اليوم؟', empty)
   assert.equal(free.handled, true)
-  assert.match(free.reply, /من 08:00 لـ 20:00/)
+  assert.match(free.reply, /ما فماش مواعيد مسجّلة اليوم/)
+  assert.match(free.reply, /النهار كامل حر/)
 })
 
 test('missing data snapshot asks the client to send data (never fabricates)', () => {
