@@ -472,7 +472,7 @@ export default function Assistant() {
       {
         id: nextId(),
         role: 'assistant',
-        text: 'ما عملناش حتى حاجة — كل شيء باقي كيما هو.'
+        text: 'ما عملناش حتى حاجة — كل شيء باقي كيما هو.',
         time: clockNow(),
       },
     ])
