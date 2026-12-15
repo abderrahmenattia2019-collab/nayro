@@ -617,10 +617,17 @@ function extractPriority(normalised) {
   return 'medium'
 }
 
-function extractTime(normalised) {
-  const explicit = normalised.match(/(\d{1,2}):(\d{2})/)
+function extractTime(normalised, raw = '') {
+  // Colons are punctuation, so normalisation already replaced them with spaces.
+  // Read the clock time from the raw message so minutes survive.
+  const explicit = String(raw ?? '').match(/(\d{1,2}):(\d{2})/) || normalised.match(/(\d{1,2}):(\d{2})/)
   if (explicit) {
     const candidate = `${String(Number(explicit[1])).padStart(2, '0')}:${explicit[2]}`
+    if (TIME_RE.test(candidate)) return candidate
+  }
+  const spaced = normalised.match(/(?:على|الساعه|في)\s*(\d{1,2})\s+(\d{2})\b/)
+  if (spaced) {
+    const candidate = `${String(Number(spaced[1])).padStart(2, '0')}:${spaced[2]}`
     if (TIME_RE.test(candidate)) return candidate
   }
   const hour = normalised.match(/(?:على|الساعه|الساعة|في)\s*(\d{1,2})\b/)
@@ -673,7 +680,7 @@ export function detectIntent(message, data) {
       params: {
         title: extractTitle(message),
         due: dateInText || '',
-        time: extractTime(normalised),
+        time: extractTime(normalised, message),
         priority: extractPriority(normalised),
       },
     }
