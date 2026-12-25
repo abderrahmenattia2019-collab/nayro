@@ -89,7 +89,7 @@ test('available time accounts for the day window, elapsed time and fixed events'
   // Later in the day the remaining window shrinks (elapsed time is respected)
   const afternoon = generatePlan(makeSnapshot({ nowMinutes: 15 * 60 }))
   assert.ok(afternoon.totals.effectiveMinutes < morning.totals.effectiveMinutes)
-  assert.ok(afternoon.proposal.every((item) => item.startMinutes >= 15 * 60))
+  assert.ok(afternoon.proposal.every((item) => item.start >= 15 * 60))
 })
 
 test('missing durations are estimated deterministically and clearly flagged', () => {
