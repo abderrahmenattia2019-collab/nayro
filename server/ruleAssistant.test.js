@@ -20,6 +20,8 @@ function makeSnapshot(overrides = {}) {
   return {
     today: '2026-12-07',
     timezoneOffsetMinutes: -60,
+    // Fixed local clock (08:00) so planner answers are deterministic.
+    nowMinutes: 8 * 60,
     tasks: [
       { id: 't1', title: 'خلّص تقرير المشروع الشهري', priority: 'high', due: '2026-12-07', time: '17:00', done: false },
       { id: 't2', title: 'رتّب المكتب', priority: 'low', due: '2026-12-07', time: '10:00', done: true },
@@ -309,12 +311,16 @@ test('file queries: count, recent list, search; never claims to read file conten
 test('daily plan separates fixed calendar events from deterministic suggestions', () => {
   const a = ask('كيفاش ننظّم نهاري؟')
   assert.equal(a.intent, 'daily_plan')
+  assert.match(a.reply, /خطّة 7 ديسمبر — نافذة النهار 08:00–20:00/)
   assert.match(a.reply, /المواعيد المثبتة اليوم \(من الأجندة — ماشي اقتراح\):/)
-  assert.match(a.reply, /09:30 — اجتماع الفريق/)
+  assert.match(a.reply, /09:30–10:30 — اجتماع الفريق/)
   assert.match(a.reply, /ترتيب مقترح لمهام اليوم \(اقتراح من نايرو، ماشي مواعيد مسجّلة\):/)
-  assert.match(a.reply, /1\. «خلّص الفاتورة القديمة»/)
-  assert.match(a.reply, /2\. «خلّص تقرير المشروع الشهري»/)
-  assert.match(a.reply, /ما نخترعش توقيتات جديدة/)
+  assert.match(a.reply, /1\. «خلّص تقرير المشروع الشهري» — 08:00–08:30/)
+  assert.match(a.reply, /2\. «خلّص الفاتورة القديمة» — 08:30–09:00/)
+  assert.match(a.reply, /ما نخترعوش مهام ولا مواعيد/)
+  assert.equal(a.action?.type, 'apply_plan')
+  assert.equal(a.action?.needsConfirmation, true)
+  assert.equal(a.action?.entries.length, 2)
   // suggested order never includes tasks that don't exist or already done today
   assert.doesNotMatch(a.reply, /اشري خضرة/)
   assert.doesNotMatch(a.reply, /رتّب المكتب/)

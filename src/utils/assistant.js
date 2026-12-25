@@ -65,11 +65,13 @@ export function buildAssistantContext({ tasks = [], events = [], files = [], fol
  * Only the caller's own records are ever included.
  */
 export function buildRuleSnapshot({ tasks = [], events = [], files = [], folders = [] } = {}) {
+  const now = new Date()
   return {
     today: todayISO(),
-    // The browser's own offset, so the server computes ranges in the user's
-    // local calendar instead of the server's timezone.
-    timezoneOffsetMinutes: new Date().getTimezoneOffset(),
+    // The user's own clock: local calendar date + local minutes since midnight,
+    // so the deterministic planner never guesses from the server's timezone.
+    timezoneOffsetMinutes: now.getTimezoneOffset(),
+    nowMinutes: now.getHours() * 60 + now.getMinutes(),
     tasks: tasks.slice(0, 300).map((task) => ({
       id: task.id,
       title: task.title,

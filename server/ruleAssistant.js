@@ -231,8 +231,15 @@ export function sanitizeData(raw) {
     }))
     .filter((folder) => folder.name)
 
+  const nowRaw = source.nowMinutes
+  const nowMinutes =
+    nowRaw === null || nowRaw === undefined || nowRaw === '' || !Number.isFinite(Number(nowRaw))
+      ? null
+      : Math.max(0, Math.min(1440, Math.round(Number(nowRaw))))
+
   return {
     today,
+    nowMinutes,
     timezoneOffsetMinutes: Number.isFinite(Number(source.timezoneOffsetMinutes))
       ? Number(source.timezoneOffsetMinutes)
       : 0,
@@ -1172,7 +1179,10 @@ const localNowMinutes = (snapshot) => {
 
 const plannerInput = (snapshot) => ({
   today: snapshot.today,
-  nowMinutes: localNowMinutes(snapshot),
+  nowMinutes:
+    snapshot.nowMinutes === null || snapshot.nowMinutes === undefined
+      ? localNowMinutes(snapshot)
+      : snapshot.nowMinutes,
   tasks: snapshot.tasks,
   events: snapshot.events,
 })
@@ -1233,7 +1243,7 @@ function answerDailyPlan(data) {
 
   const remaining = plan.proposal.length + plan.unscheduled.length
   if (remaining === 0) {
-    lines.push('ما فماش مهام باقية لليوم ولا مواعيد، فما عندي ما نرتّب توّا. زيد مهامك و نرجعو ننظّمو.')
+    lines.push('ما فماش مهام ولا مواعيد لليوم، فما عندي ما نرتّب توّا. زيد مهامك و نرجعو ننظّمو.')
     return { reply: bullets(lines), action: null, meta: { proposed: 0, unscheduled: 0 } }
   }
 
