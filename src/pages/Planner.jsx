@@ -91,7 +91,9 @@ export default function PlannerPage({ onNavigate }) {
           durationEstimated: Boolean(item.durationEstimated),
           overdue: Boolean(item.overdue),
           due: item.due || '',
-          start: item.start || item.time || '',
+          // The server returns BOTH numeric minutes (`start`) and the "HH:MM"
+          // label (`time`); the draft and the <input type="time"> need "HH:MM".
+          start: item.time || '',
         })),
       )
       setRemoved([])
