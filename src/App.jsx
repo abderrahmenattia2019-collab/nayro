@@ -5,6 +5,7 @@ import MobileTopbar from './components/MobileTopbar.jsx'
 import Toast from './components/Toast.jsx'
 import Dashboard from './pages/Dashboard.jsx'
 import Tasks from './pages/Tasks.jsx'
+import PlannerPage from './pages/Planner.jsx'
 import CalendarPage from './pages/Calendar.jsx'
 import Files from './pages/Files.jsx'
 import Assistant from './pages/Assistant.jsx'
@@ -14,6 +15,7 @@ import { AppDataProvider } from './state/AppDataContext.jsx'
 const PAGES = {
   dashboard: Dashboard,
   tasks: Tasks,
+  planner: PlannerPage,
   calendar: CalendarPage,
   files: Files,
   assistant: Assistant,
