@@ -26,7 +26,7 @@ function makeSnapshot(overrides = {}) {
 }
 
 const entriesFromProposal = (proposal) =>
-  proposal.map((item) => ({ taskId: item.taskId, start: item.start, duration: item.duration }))
+  proposal.map((item) => ({ taskId: item.taskId, start: item.time, duration: item.duration }))
 
 function overlaps(aStart, aEnd, bStart, bEnd) {
   return aStart < bEnd && bStart < aEnd
@@ -78,12 +78,13 @@ test('generated slots stay inside the window, do not overlap each other or calen
 
 test('available time accounts for the day window, elapsed time and fixed events', () => {
   const morning = generatePlan(makeSnapshot())
+  assert.equal(morning.totals.windowMinutes, WINDOW_MINUTES)
+  assert.equal(morning.totals.effectiveMinutes, WINDOW_MINUTES)
   // 12h window − 60min اجتماع الفريق − 60min (default duration) موعد طبيب
-  assert.equal(morning.totals.effectiveMinutes, WINDOW_MINUTES - 120)
-  assert.equal(
-    morning.totals.freeMinutes,
-    morning.totals.effectiveMinutes - morning.totals.plannedMinutes - morning.totals.breakMinutes,
-  )
+  assert.equal(morning.totals.availableMinutes, WINDOW_MINUTES - 120)
+  assert.equal(morning.totals.plannedMinutes, 120)
+  assert.equal(morning.totals.breakMinutes, 15)
+  assert.equal(morning.totals.freeMinutes, morning.totals.availableMinutes - morning.totals.plannedMinutes)
   assert.ok(morning.totals.freeMinutes >= 0)
   // Later in the day the remaining window shrinks (elapsed time is respected)
   const afternoon = generatePlan(makeSnapshot({ nowMinutes: 15 * 60 }))
@@ -118,9 +119,10 @@ test('breaks are left between long focus blocks and are never placed over events
   assert.ok(plan.breaks.length >= 1, 'a break is proposed after a long focus block')
   const breakInterval = plan.breaks[0]
   const first = plan.proposal[0]
-  assert.ok(breakInterval.start >= first.endMinutes)
+  assert.ok(breakInterval.start >= first.end)
+  assert.equal(breakInterval.minutes, 15)
   const second = plan.proposal[1]
-  assert.ok(second.startMinutes >= breakInterval.end)
+  assert.ok(second.start >= breakInterval.end)
 })
 
 test('tasks that cannot fit are reported as unscheduled, never silently dropped or invented', () => {
@@ -228,7 +230,7 @@ test('approval produces planner events and never modifies or deletes regular cal
     assert.ok(event.taskId)
     assert.equal(event.type, 'task')
     assert.ok(event.time && event.endTime)
-    assert.ok(event.id.startsWith('planner-'))
+    assert.match(event.id, /^pe-\d{8}-/)
   }
   // Removing a regular event through the planner API is refused
   const removalAttempt = validateApply({
