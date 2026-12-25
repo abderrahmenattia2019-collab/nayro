@@ -49,7 +49,8 @@ async function postJson(path, body) {
 }
 
 export default function PlannerPage({ onNavigate }) {
-  const { applyPlannerSchedule } = useAppData()
+  const { applyPlannerSchedule, getSnapshot } = useAppData()
+  const snapshot = () => buildRuleSnapshot(getSnapshot())
   const [status, setStatus] = useState('loading')
   const [loadError, setLoadError] = useState('')
   const [plan, setPlan] = useState(null)
@@ -77,7 +78,7 @@ export default function PlannerPage({ onNavigate }) {
     setProposal(null)
     setCheck(null)
     try {
-      const payload = await postJson('/api/planner/generate', { data: buildRuleSnapshot() })
+      const payload = await postJson('/api/planner/generate', { data: snapshot() })
       if (!mountedRef.current) return null
       const nextPlan = payload.plan
       setPlan(nextPlan)
@@ -122,7 +123,7 @@ export default function PlannerPage({ onNavigate }) {
     const timer = setTimeout(async () => {
       try {
         const payload = await postJson('/api/planner/validate', {
-          data: buildRuleSnapshot(),
+          data: snapshot(),
           date: plan.date,
           entries: draft.map((item) => ({ taskId: item.taskId, start: item.start, duration: item.duration })),
           removeEventIds: [],
@@ -189,7 +190,7 @@ export default function PlannerPage({ onNavigate }) {
     setRescheduleBusy(true)
     setNotice(null)
     try {
-      const payload = await postJson('/api/planner/reschedule', { data: buildRuleSnapshot() })
+      const payload = await postJson('/api/planner/reschedule', { data: snapshot() })
       if (mountedRef.current) setProposal(payload.proposal)
     } catch (error) {
       if (mountedRef.current) setNotice({ tone: 'error', text: error?.message || 'ما نجمناش نحضّرو مقترح إعادة الجدولة.' })
@@ -230,7 +231,7 @@ export default function PlannerPage({ onNavigate }) {
     setNotice(null)
     try {
       const payload = await postJson('/api/planner/apply', {
-        data: buildRuleSnapshot(),
+        data: snapshot(),
         date: pending.date,
         entries: pending.entries,
         removeEventIds: pending.removeEventIds,
